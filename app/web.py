@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import ipaddress
 import logging
@@ -10,7 +11,8 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
@@ -27,18 +29,20 @@ from .config import (
     social_any_enabled,
 )
 from .db import Database, now_iso
+from .memory import rss_mb
 from .qrlogin import STATUS_TEXT, LoginError, QrLoginManager, render_qr_png
 from .runner import WorkerManager
 
 logger = logging.getLogger(__name__)
 
 TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
+_TEMPLATE_HTML: str | None = None
 
 
 class AccountIn(BaseModel):
     name: str = Field(min_length=1, max_length=64)
-    cookie: str = ""
-    remark: str = ""
+    cookie: str = Field(default="", max_length=16 * 1024)
+    remark: str = Field(default="", max_length=200)
     enabled: bool = True
 
 
@@ -62,10 +66,10 @@ class SocialConfigIn(BaseModel):
 class K2018ConfigIn(BaseModel):
     """面板保存的 2018K 接入配置；密码/OpenId 留空表示保持原值。"""
 
-    openid: str = ""
-    instances: list[K2018InstanceIn] = Field(default_factory=list)
-    admin_username: str = ""
-    admin_password: str = ""
+    openid: str = Field(default="", max_length=64)
+    instances: list[K2018InstanceIn] = Field(default_factory=list, max_length=20)
+    admin_username: str = Field(default="", max_length=128)
+    admin_password: str = Field(default="", max_length=256)
     clear_admin: bool = False
 
 
@@ -81,13 +85,13 @@ class PriceTierIn(BaseModel):
 
 class RuleIn(BaseModel):
     name: str = Field(min_length=1, max_length=64)
-    item_id: str = "*"
+    item_id: str = Field(default="*", max_length=64)
     enabled: bool = True
     mode: str = Field(default="text", pattern="^(text|card|upstream|minidaily)$")
-    content: str = ""
+    content: str = Field(default="", max_length=5000)
     auto_confirm: bool = False
     priority: int = 0
-    remark: str = ""
+    remark: str = Field(default="", max_length=200)
     #: 2018K 模式：规则绑定哪个实例、卡密多少天
     software_id: str = Field(default="", max_length=64)
     #: fixed = 本商品固定天数；per_amount = 订单金额 × 每元天数；tiers = 规格档位
@@ -103,30 +107,30 @@ class ReplyRuleIn(BaseModel):
 
     name: str = Field(min_length=1, max_length=64)
     kind: str = Field(default="keyword", pattern="^(" + "|".join(KINDS) + ")$")
-    item_id: str = "*"
+    item_id: str = Field(default="*", max_length=64)
     #: 关键词（逗号 / 分号 / 竖线 / 换行分隔），kind=keyword 时必填
-    keywords: str = ""
+    keywords: str = Field(default="", max_length=1000)
     #: contains 包含 / exact 完全一致 / regex 正则
     match_type: str = Field(default="contains", pattern="^(" + "|".join(MATCH_TYPES) + ")$")
-    content: str = ""
+    content: str = Field(default="", max_length=5000)
     enabled: bool = True
     #: 同一个会话只回一次（否则买家每发一句都会被回一遍）
     once_per_chat: bool = True
     #: 同一买家多少秒内不再回同一条规则；0 = 不限制
     cooldown: int = 60
     priority: int = 0
-    remark: str = ""
+    remark: str = Field(default="", max_length=200)
 
 
 class LoginIn(BaseModel):
     name: str = Field(min_length=1, max_length=64)
-    remark: str = ""
+    remark: str = Field(default="", max_length=200)
 
 
 class CardsIn(BaseModel):
-    item_id: str = "*"
-    contents: list[str] = Field(default_factory=list)
-    raw_text: str = ""
+    item_id: str = Field(default="*", max_length=64)
+    contents: list[Annotated[str, Field(max_length=2000)]] = Field(default_factory=list)
+    raw_text: str = Field(default="", max_length=1_000_000)
 
 
 def k2018_view() -> dict[str, Any]:
@@ -196,6 +200,57 @@ def _is_ip_literal(host: str) -> bool:
     return True
 
 
+class _BodyLimitMiddleware:
+    """ASGI 层请求体上限；在 FastAPI 读 body / 鉴权依赖之前生效。"""
+
+    def __init__(self, app: Any, max_bytes: int) -> None:
+        self.app = app
+        self.max_bytes = max(1, max_bytes)
+
+    @property
+    def _detail(self) -> str:
+        return f"请求体太大（上限 {self.max_bytes // 1024 // 1024} MB）"
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = {key.lower(): value for key, value in scope.get("headers", [])}
+        raw_length = headers.get(b"content-length")
+        if raw_length is not None:
+            try:
+                length = int(raw_length)
+            except ValueError:
+                await self._reject(scope, receive, send, 400, "Content-Length 无效")
+                return
+            if length < 0 or length > self.max_bytes:
+                await self._reject(scope, receive, send, 413, self._detail)
+                return
+
+        received = 0
+
+        async def limited_receive() -> dict[str, Any]:
+            nonlocal received
+            message = await receive()
+            if message.get("type") == "http.request":
+                received += len(message.get("body", b""))
+                if received > self.max_bytes:
+                    raise HTTPException(status_code=413, detail=self._detail)
+            return message
+
+        await self.app(scope, limited_receive, send)
+
+    @staticmethod
+    async def _reject(
+        scope: dict[str, Any], receive: Any, send: Any, status: int, detail: str
+    ) -> None:
+        response = JSONResponse({"detail": detail}, status_code=status)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Cache-Control"] = "no-store"
+        await response(scope, receive, send)
+
+
 def create_app(db: Database | None = None, manager: WorkerManager | None = None) -> FastAPI:
     database = db or Database(settings.db_path)
 
@@ -211,14 +266,49 @@ def create_app(db: Database | None = None, manager: WorkerManager | None = None)
             logger.warning("读取 2018K 面板配置失败：%s", exc)
         mgr = manager or WorkerManager(database)
         app.state.manager = mgr
+        logger.info("进程内存基线：%.0f MB", rss_mb())
         await mgr.sync()
+
+        async def _memory_watch() -> None:
+            while True:
+                await asyncio.sleep(300)
+                usage = rss_mb()
+                if settings.memory_warn_mb and usage >= settings.memory_warn_mb:
+                    logger.warning(
+                        "进程内存 %.0f MB，已超过警戒线 %s MB；请检查账号数或消息保留期",
+                        usage, settings.memory_warn_mb,
+                    )
+
+        async def _prune_messages() -> None:
+            while True:
+                await asyncio.sleep(3600)
+                days = settings.message_retention_days
+                if days > 0:
+                    try:
+                        deleted = await database.prune_history(days)
+                        if deleted:
+                            logger.info("清理消息流水：删除 %s 条（保留 %s 天）", deleted, days)
+                    except Exception as exc:
+                        logger.warning("清理消息流水失败：%s", exc)
+
+        memory_task = asyncio.create_task(_memory_watch(), name="memory-watch")
+        prune_task = asyncio.create_task(_prune_messages(), name="message-prune")
         try:
             yield
         finally:
+            memory_task.cancel()
+            prune_task.cancel()
             await mgr.stop_all()
             await app.state.qr.close()
 
-    app = FastAPI(title="闲鱼自动发货工具", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(
+        title="闲鱼自动发货工具", version="0.1.0", lifespan=lifespan,
+        docs_url=None, redoc_url=None, openapi_url=None,
+    )
+    app.add_middleware(
+        _BodyLimitMiddleware,
+        max_bytes=max(1, settings.max_body_mb) * 1024 * 1024,
+    )
     app.state.db = database
     app.state.qr = QrLoginManager()
 
@@ -273,14 +363,32 @@ def create_app(db: Database | None = None, manager: WorkerManager | None = None)
     def _qr(request: Request) -> QrLoginManager:
         return request.app.state.qr
 
-    def _is_loopback(request: Request) -> bool:
-        host = (request.client.host if request.client else "") or ""
-        loopback = host in ("127.0.0.1", "::1", "localhost") or host.startswith("127.")
-        if loopback and request.headers.get("x-forwarded-for"):
-            # 反代后面的真实来源不是本机；不能因为 TCP 对端是 127.0.0.1
-            # 就把远程请求当成 localhost。管理 token 仍然需要配置。
+    def _host_name(raw: str) -> str:
+        raw = (raw or "").strip().lower()
+        if raw.startswith("["):
+            return raw.split("]")[0] + "]"
+        if ":" in raw:
+            return raw.split(":")[0]
+        return raw
+
+    def _is_loopback_host(host: str) -> bool:
+        name = (host or "").strip().lower()
+        if name in ("localhost", "127.0.0.1", "::1", "[::1]"):
+            return True
+        try:
+            return ipaddress.ip_address(name.strip("[]")).is_loopback
+        except ValueError:
             return False
-        return loopback
+
+    def _is_loopback(request: Request) -> bool:
+        # 同机反代会把 peer 变成 127.0.0.1；带任何代理头都不能当本机。
+        proxy_headers = ("x-forwarded-for", "x-real-ip", "forwarded", "x-forwarded-proto")
+        if any(request.headers.get(name) for name in proxy_headers):
+            return False
+        # 即使反代剥掉代理头，只要 Host 是公网域名，也不能走无口令兜底。
+        if not _is_loopback_host(_host_name(request.headers.get("host") or "")):
+            return False
+        return _is_loopback_host((request.client.host if request.client else "") or "")
 
     def _client_ip(request: Request) -> str:
         return (request.client.host if request.client else "") or "-"
@@ -291,6 +399,7 @@ def create_app(db: Database | None = None, manager: WorkerManager | None = None)
     outbound_calls = _RateLimiter(limit=10, window=60.0)
 
     def _throttle_outbound(request: Request, what: str) -> None:
+        _require_same_origin(request)
         key = f"{what}:{_client_ip(request)}"
         wait = outbound_calls.blocked_for(key)
         if wait > 0:
@@ -301,14 +410,29 @@ def create_app(db: Database | None = None, manager: WorkerManager | None = None)
             )
         outbound_calls.hit(key)
 
+    def _url_host(value: str) -> str:
+        try:
+            return urlsplit(value).netloc.lower()
+        except ValueError:
+            return ""
+
     def _same_origin(request: Request) -> bool:
-        if request.headers.get("sec-fetch-site", "").lower() == "cross-site":
+        site = request.headers.get("sec-fetch-site", "").lower()
+        if site == "cross-site":
             return False
-        origin = request.headers.get("origin")
-        if not origin:
-            return True
         expected_host = (request.headers.get("host") or "").lower()
-        return origin.lower().split("://", 1)[-1] == expected_host
+        origin = request.headers.get("origin") or ""
+        if origin:
+            return _url_host(origin) == expected_host
+        referer = request.headers.get("referer") or ""
+        if referer:
+            return _url_host(referer) == expected_host
+        return site in ("", "same-origin")
+
+    def _require_same_origin(request: Request) -> None:
+        if not _same_origin(request):
+            logger.warning("拒绝跨站请求：%s %s", request.method, request.url.path)
+            raise HTTPException(status_code=403, detail="跨站请求被拒绝")
 
     async def require_admin(
         request: Request,
@@ -368,7 +492,10 @@ def create_app(db: Database | None = None, manager: WorkerManager | None = None)
 
     @app.get("/", response_class=HTMLResponse)
     async def index() -> HTMLResponse:
-        return HTMLResponse((TEMPLATE_DIR / "index.html").read_text(encoding="utf-8"))
+        global _TEMPLATE_HTML
+        if _TEMPLATE_HTML is None:
+            _TEMPLATE_HTML = (TEMPLATE_DIR / "index.html").read_text(encoding="utf-8")
+        return HTMLResponse(_TEMPLATE_HTML)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
@@ -452,6 +579,7 @@ def create_app(db: Database | None = None, manager: WorkerManager | None = None)
     @app.get("/api/login/{session_id}/poll", dependencies=guard)
     async def login_poll(session_id: str, request: Request) -> dict[str, Any]:
         """轮询扫码状态；确认后自动把账号存进数据库并开始监听。"""
+        _require_same_origin(request)
         qr = _qr(request)
         session = qr.get(session_id)
         if session is None:

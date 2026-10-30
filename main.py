@@ -74,6 +74,11 @@ def main() -> None:
             settings.log_max_bytes // 1024 // 1024,
             settings.log_backup_count,
         )
+    if not settings.admin_token:
+        logger.warning(
+            "未配置 XY_ADMIN_TOKEN：管理接口只接受本机访问。"
+            "如果通过 Nginx/Caddy 等反向代理对外提供后台，请务必设置 XY_ADMIN_TOKEN。"
+        )
     uvicorn.run(
         create_app(),
         host=settings.host,

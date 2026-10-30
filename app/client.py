@@ -25,6 +25,7 @@ import websockets
 
 from .codec import buyer_nick_from_session, pick_display_name
 from .config import settings
+from .memory import cap_mapping
 from .sign import (
     generate_device_id,
     generate_mid,
@@ -563,6 +564,7 @@ class XianyuClient:
                 _IM_TOKEN_CACHE[self.user_id] = (
                     str(token), effective_tk, self.cookie_str, time.time() + ttl
                 )
+                cap_mapping(_IM_TOKEN_CACHE, 500)
             return str(token)
         if _is_risk_control(ret):
             self.invalidate_im_token()

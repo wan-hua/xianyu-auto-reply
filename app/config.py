@@ -94,6 +94,28 @@ def _bool(name: str, default: bool) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _total_ram_mb() -> int:
+    """机器总内存（MB）；读不到返回 0。"""
+    try:
+        with open("/proc/meminfo", encoding="ascii") as handle:
+            for line in handle:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def _low_memory_default() -> bool:
+    """<=768MB 的小机器自动进入低内存模式。"""
+    total = _total_ram_mb()
+    return 0 < total <= 768
+
+
+def _low_memory_env() -> bool:
+    return _bool("XY_LOW_MEMORY", _low_memory_default())
+
+
 def _int(name: str, default: int) -> int:
     """读一个整数配置；没配、填空或者填错都退回默认值。
 
@@ -143,6 +165,22 @@ class Settings:
     log_max_bytes: int = field(default_factory=lambda: _int("XY_LOG_MAX_BYTES", 10 * 1024 * 1024))
     #: 保留几份历史日志，默认 5
     log_backup_count: int = field(default_factory=lambda: _int("XY_LOG_BACKUP_COUNT", 5))
+    #: 整个 HTTP 请求体上限（MB）；FastAPI 读 body 前由中间件拦截
+    max_body_mb: int = field(
+        default_factory=lambda: max(1, min(256, _int("XY_MAX_BODY_MB", 32)))
+    )
+    #: 小内存模式；默认按机器总内存自动判断
+    low_memory: bool = field(default_factory=_low_memory_env)
+    #: 同时处理的图片/视频上传数；本地无媒体库，保留给后续模块
+    media_concurrency: int = field(
+        default_factory=lambda: max(1, min(8, _int("XY_MEDIA_CONCURRENCY", 1 if _low_memory_env() else 2)))
+    )
+    #: 进程 RSS 告警阈值（MB）；0 = 不告警
+    memory_warn_mb: int = field(default_factory=lambda: _int("XY_MEMORY_WARN_MB", 400))
+    #: 消息流水保留天数；0 = 永久
+    message_retention_days: int = field(
+        default_factory=lambda: _int("XY_MESSAGE_RETENTION_DAYS", 30)
+    )
 
     # 发货行为
     delivery_cooldown: int = field(default_factory=lambda: _int("XY_DELIVERY_COOLDOWN", 600))

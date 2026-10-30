@@ -13,6 +13,10 @@
 
 set -euo pipefail
 
+# 512 MB 小机器的基础保险：限制 glibc 线程 arena 数量，并让日志不被缓冲。
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
+export PYTHONUNBUFFERED="${PYTHONUNBUFFERED:-1}"
+
 # 不管从哪调用，都切到脚本所在目录，否则 .env / data/ 的相对路径全错。
 # 必须解析符号链接：把 start.sh 软链到 ~/bin 之类的目录时，BASH_SOURCE 指向的是
 # 那个链接本身，dirname 会得到链接所在目录 —— 曾经因此在错误的地方建出 .venv。

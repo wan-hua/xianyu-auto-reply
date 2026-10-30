@@ -20,6 +20,8 @@ from typing import Any
 
 import msgpack
 
+from .memory import cap_mapping
+
 logger = logging.getLogger(__name__)
 
 #: 卖家侧「买家已付款」类系统卡片文案，命中即视为待发货。
@@ -1125,6 +1127,8 @@ def note_unparsed(raw: dict[str, Any]) -> None:
         _UNKNOWN_SHAPES[shape] += 1
         return
     _UNKNOWN_SHAPES[shape] = 1
+    # 闲鱼改格式时可能出现大量键组合，512MB 机器不能无限长
+    cap_mapping(_UNKNOWN_SHAPES, 256)
 
     if shape == ("unread",):
         logger.warning(

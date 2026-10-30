@@ -91,6 +91,18 @@ async def test_remote_allow_flag_without_token_is_fail_closed(tmp_path, monkeypa
     assert "XY_ADMIN_TOKEN" in res.json()["detail"]
 
 
+async def test_request_body_limit_is_enforced(tmp_path, monkeypatch):
+    """在鉴权依赖读 body 之前就拒绝超大请求。"""
+    monkeypatch.setattr("app.config.settings.max_body_mb", 1)
+    app, _ = make_app(tmp_path, monkeypatch)
+    res = await call(
+        app, "127.0.0.1", "POST", "/api/accounts",
+        content=b"x" * (2 * 1024 * 1024),
+        headers={"Content-Type": "application/json"},
+    )
+    assert res.status_code == 413
+
+
 async def test_bad_host_is_rejected(tmp_path, monkeypatch):
     app, _ = make_app(tmp_path, monkeypatch)
     res = await call(app, "127.0.0.1", "GET", "/api/orders",
