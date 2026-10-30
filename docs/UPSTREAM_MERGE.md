@@ -43,8 +43,8 @@
 
 ## 验证
 
-- 本地全量：`356 passed`（ruff clean）。
-- 远端全量：`356 passed`。
+- 本地全量：`361 passed`（ruff clean）。
+- 远端全量：`361 passed`（968a 适配后）。
 - 远端迁移包实测：`/tmp/xianyu-p1-test.tar.gz`，accounts=1/rules=3/orders=47/messages=321。
 - 生产服务：active，health=200，闲鱼 IM 已连接，2018K 两个实例正常。
 - 正常停服时心跳协程的 `ConnectionClosed` 已吞掉，避免 shutdown 噪声。
