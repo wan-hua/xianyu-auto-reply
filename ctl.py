@@ -159,6 +159,55 @@ def _follow(path: Path, lines: int) -> int:
             return 0
 
 
+def _backup_paths() -> tuple[Path, Path, Path]:
+    db_path = Path(settings.db_path)
+    if not db_path.is_absolute():
+        db_path = BASE_DIR / db_path
+    key_path = Path(settings.cookie_key_path)
+    if not settings.cookie_key_explicit:
+        key_path = db_path.parent / "cookie.key"
+    return db_path, key_path, db_path.parent / "media"
+
+
+def cmd_backup(args) -> int:
+    from app.backup import BackupError, export_archive
+
+    db_path, key_path, media_dir = _backup_paths()
+    if args.out:
+        dest = Path(args.out)
+    else:
+        dest = db_path.parent / "backups" / f"xianyu-backup-{time.strftime('%Y%m%d-%H%M%S')}.tar.gz"
+    try:
+        info = export_archive(
+            db_path, dest, key_path=key_path, media_dir=media_dir,
+            include_key=args.with_key, include_media=not args.no_media,
+        )
+    except BackupError as exc:
+        print(f"✗ {exc}", file=sys.stderr)
+        return 1
+    counts = (info.get("db") or {}).get("counts") or {}
+    print(f"✓ 迁移包：{dest}")
+    print(f"  数据库：{counts.get('orders', 0)} 条订单")
+    print(f"  包含密钥：{'是（请妥善保管）' if info.get('includes_key') else '否'}")
+    return 0
+
+
+def cmd_inspect_backup(args) -> int:
+    from app.backup import BackupError, inspect_archive
+
+    try:
+        info = inspect_archive(args.archive)
+    except BackupError as exc:
+        print(f"✗ {exc}", file=sys.stderr)
+        return 1
+    counts = (info.get("db") or {}).get("counts") or {}
+    print(f"格式：{info.get('format')} v{info.get('version')}")
+    print(f"创建：{info.get('created_at')}")
+    print("行数：" + ", ".join(f"{k}={v}" for k, v in counts.items()))
+    print(f"包含密钥：{'是' if info.get('includes_key') else '否'}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ctl.py",
@@ -185,6 +234,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_logs.add_argument("-f", "--follow", action="store_true", help="持续输出新日志")
     p_logs.add_argument("-n", "--lines", type=int, default=40, help="先打印最后几行（默认 40）")
     p_logs.set_defaults(func=cmd_logs)
+
+    p_backup = sub.add_parser("backup", help="导出数据库/媒体迁移包")
+    p_backup.add_argument("--out", default="", help="输出 tar.gz 路径")
+    p_backup.add_argument("--with-key", action="store_true",
+                          help="把 cookie.key 一起打包（仅无缝迁移时使用）")
+    p_backup.add_argument("--no-media", action="store_true", help="不打包 data/media")
+    p_backup.set_defaults(func=cmd_backup)
+
+    p_inspect = sub.add_parser("inspect-backup", help="只读检查迁移包")
+    p_inspect.add_argument("archive")
+    p_inspect.set_defaults(func=cmd_inspect_backup)
 
     return parser
 

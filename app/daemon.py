@@ -229,8 +229,10 @@ def port_in_use(host: str, port: int) -> bool:
     """端口上有没有人在监听。"""
     # 0.0.0.0 / :: 是「监听所有网卡」的写法，探测时得换成回环地址
     wildcard = host in ("", "0.0.0.0", "::")  # noqa: S104 - 只是判断用户是不是填了通配地址，并不真的绑定
-    probe = "127.0.0.1" if wildcard else host
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+    is_v6 = ":" in host
+    probe = ("::1" if is_v6 else "127.0.0.1") if wildcard else host
+    family = socket.AF_INET6 if ":" in probe else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
         sock.settimeout(0.3)
         try:
             return sock.connect_ex((probe, port)) == 0

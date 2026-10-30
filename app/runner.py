@@ -903,6 +903,22 @@ class AccountWorker:
         for msg_data, key in ordered:
             fresh.append(key)
             if msg_data.get("from_me"):
+                # 卖家在手机/网页端发出的消息也要进后台流水，否则只能看到买家
+                # 单边对话。这里只记录，不自动回复、不触发发货。
+                content = str(msg_data.get("content") or "").strip()
+                if content:
+                    custom_type = int(msg_data.get("custom_type") or 0)
+                    await self.db.log_message(
+                        account_id=self.account_id,
+                        chat_id=str(msg_data.get("chat_id") or ""),
+                        sender_id=self.client.user_id if self.client else "",
+                        sender_name="我",
+                        item_id=msg_data.get("item_id") or "",
+                        order_id=msg_data.get("order_id") or "",
+                        content=content,
+                        kind="outgoing",
+                        msg_type="trade" if custom_type not in (0, 1, 2) else "chat",
+                    )
                 continue
             if not str(msg_data.get("content") or "").strip():
                 continue
