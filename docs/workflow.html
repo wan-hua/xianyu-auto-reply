@@ -74,9 +74,9 @@
     <div>
       <div class="eyebrow">XIANYU AUTO REPLY · WORKFLOW</div>
       <h1>闲鱼自动发货 · 端到端工作流</h1>
-      <p class="subtitle">从账号接入、消息分流，到建卡、确认发货、发送与异常回滚</p>
+      <p class="subtitle">从账号接入、消息分流，到建卡、原子认领、确认发货与异常回滚</p>
     </div>
-    <div class="stamp"><b>当前实现</b><br />app/runner.py · app/engine.py<br />app/client.py · app/social.py</div>
+    <div class="stamp"><b>当前实现 · 2026-10-30</b><br />app/runner.py · app/engine.py<br />app/client.py · app/social.py · app/db.py</div>
   </div>
 
   <div class="board">
@@ -87,7 +87,8 @@
           <li><code>start.sh</code> / systemd 启动 uvicorn</li>
           <li>后台 FastAPI + SQLite</li>
           <li>每个启用账号一个 AccountWorker</li>
-          <li>扫码登录或手工 Cookie</li>
+          <li>扫码登录或手工 Cookie（清洗后 AES-GCM 加密落库）</li>
+          <li>管理后台：token + Host 白名单 + CSRF 校验</li>
         </ul>
       </div>
       <div class="side-card">
@@ -95,7 +96,9 @@
         <ul>
           <li>WebSocket 推送：实时，但可能只有未读标记</li>
           <li>会话列表轮询 + 历史补拉：保证正文到达</li>
-          <li>统一按 <code>messageId</code> 去重</li>
+          <li>统一按 <code>messageId</code> / <code>seen_messages</code> 去重</li>
+          <li>卖家 <code>from_me</code> 消息只记 outgoing，不回复、不发货</li>
+          <li>处理异常撤销 seen，最多重试 3 次</li>
         </ul>
       </div>
       <div class="side-card">
@@ -104,6 +107,8 @@
           <li>断线按 5/10/30/60/120 秒退避</li>
           <li>订单轮询 30 秒，收到推送提前唤醒</li>
           <li>2018K 查单失败 10 秒后重试一次</li>
+          <li><code>mark_sending</code> 数据库原子认领，重复路径只能一个发送</li>
+          <li><code>ctl.py backup</code> 可做 SQLite 在线快照</li>
           <li><code>DRY_RUN</code> 只打日志，不建资源</li>
         </ul>
       </div>
@@ -116,9 +121,10 @@
         <p class="hint">先有账号，才有人替你听消息</p>
         <ul>
           <li><b>start.sh</b> 检查单实例 / 端口 / venv，交给 uvicorn；systemd 负责常驻。</li>
-          <li>FastAPI 打开后台，SQLite 初始化并加载面板保存的配置。</li>
-          <li>扫码登录写入 Cookie，<b>WorkerManager</b> 为每个启用账号启动 Worker。</li>
-          <li>Worker 建 WebSocket：心跳 → <code>/reg</code> → ackDiff，然后启动轮询任务。</li>
+          <li>FastAPI 打开后台，SQLite 初始化并加载面板保存的配置；历史明文 Cookie 自动迁移为 AES-256-GCM 密文。</li>
+          <li>管理后台 token 鉴权（无 token 仅本机）；域名访问需配置 <code>XY_ALLOWED_HOSTS</code>，写请求做 CSRF 同源校验。</li>
+          <li>扫码登录写入 Cookie（清洗后加密落库），<b>WorkerManager</b> 为每个启用账号启动 Worker。</li>
+          <li>Worker 建 WebSocket：心跳 → <code>/reg</code> → ackDiff，然后启动轮询任务；定期用 <code>verify_login</code> 做业务接口自检。</li>
         </ul>
       </section>
       <div class="connector"><span></span></div>
@@ -143,8 +149,9 @@
         <ul>
           <li>WebSocket 推送进入收帧循环；会话轮询按固定间隔补齐正文。</li>
           <li>解析 msgpack/base64 卡片，提取 <code>chat_id</code>、买家、商品、订单号。</li>
-          <li>先查 <code>seen_messages</code>，同一 <code>messageId</code> 只处理一次。</li>
+          <li>先查 <code>seen_messages</code>，同一 <code>messageId</code> 只处理一次；处理异常时撤销标记，最多重试 3 次。</li>
           <li>补买家真名 → 写 <code>messages</code> 流水 → 标记 chat / trade。</li>
+          <li>卖家在客户端发出的 <code>from_me</code> 消息只记 outgoing，不回复、不发货。</li>
           <li><b>旧会话保护</b>：最后消息超过 1 天，整段忽略；只处理新消息。</li>
         </ul>
       </section>
@@ -157,15 +164,15 @@
         <div class="branch">
           <div class="branch-card">
             <h4>系统 / 交易消息</h4>
-            <p>关闭自动回复；按内容触发领取小红花、提醒收货、求花、好评。</p>
+            <p>关闭自动回复；按内容触发领取小红花、提醒收货、求花、好评。付款卡片也必须查订单归属，不能凭卡片形态直接发。</p>
           </div>
           <div class="branch-card">
             <h4>真人聊天</h4>
-            <p>商品 / 关键词规则匹配；冷却与每会话一次；付款文本还要核实订单。</p>
+            <p>商品 / 关键词规则匹配；冷却与每会话一次；付款文本同样必须核实订单。</p>
           </div>
         </div>
         <ul style="margin-top:12px">
-          <li>付款卡片或核实过的付款文本进入发货决策；订单轮询同样进入。</li>
+          <li>所有付款触发（系统卡片 / 真人文本 / 订单轮询）进入发货决策前都要核实订单：待发货 + buyerId 归属。</li>
           <li>已发货、冷却中、无规则、鉴权失败：跳过并记录原因。</li>
         </ul>
       </section>
@@ -182,6 +189,7 @@
           <div class="mode"><b>固定文案</b>变量渲染后直接发送</div>
         </div>
         <ul style="margin-top:12px">
+          <li>内容准备好后先做 <code>mark_sending</code> 数据库原子认领；IM 推送和订单轮询只能有一个成功。</li>
           <li>上游失败：<code>upstream_failed</code>；MiniDaily 失败：<code>invite_failed</code>。</li>
           <li>本地卡池出库即锁定，发送失败会退回库存。</li>
         </ul>
@@ -190,8 +198,8 @@
 
       <section class="stage accent-6">
         <div class="num">6</div>
-        <h2>确认发货 → 发送卡密</h2>
-        <p class="hint">关键顺序：先确认，成功后才发送；失败绝不发卡</p>
+        <h2>原子认领 → 确认发货 → 发送卡密</h2>
+        <p class="hint">关键顺序：先认领、再确认，成功后才发送；失败绝不发卡</p>
         <div class="split">
           <div class="branch-card ok">
             <h4>SUCCESS / 已发货</h4>
@@ -203,6 +211,7 @@
           </div>
         </div>
         <ul style="margin-top:12px">
+          <li><code>mark_sending</code> 认领失败：说明已发出或另一条路径正在发，本次直接中止并回滚刚创建的资源。</li>
           <li>发送失败：<code>send_failed</code>，回滚卡密并记录；不会误标为已发货。</li>
           <li>发送成功：<code>mark_delivered</code> + 写 outgoing 消息流水。</li>
         </ul>
@@ -214,9 +223,10 @@
         <h2>记录 · 面板 · 可观测</h2>
         <p class="hint">所有结果都能在后台追溯</p>
         <ul>
-          <li>订单状态：<code>delivered</code> / <code>confirm_failed</code> / <code>send_failed</code> / <code>upstream_failed</code> / <code>invite_failed</code>。</li>
-          <li>消息流水、发货记录、账号连接状态、规则与卡密池都在面板查看。</li>
-          <li>2018K 健康检查只在启动、保存配置、手动点击时执行，不做定时轮询。</li>
+          <li>订单状态：<code>sending</code> / <code>delivered</code> / <code>confirm_failed</code> / <code>send_failed</code> / <code>upstream_failed</code> / <code>invite_failed</code>。</li>
+          <li>消息流水、发货记录、账号连接状态、规则与卡密池都在面板查看；管理接口有 token / Host / CSRF / 限流保护。</li>
+          <li>2018K 健康检查只在启动、保存配置、手动点击时执行，不做定时轮询；建卡失败只记订单级原因。</li>
+          <li><code>ctl.py backup</code> 生成 SQLite 在线快照，<code>inspect-backup</code> 只读校验迁移包。</li>
         </ul>
       </section>
     </main>
@@ -235,6 +245,7 @@
       <div class="side-card">
         <h3>订单状态</h3>
         <div class="legend">
+          <span class="pill amber">sending 发送中/结果未知</span>
           <span class="pill green">delivered 已发货</span>
           <span class="pill red">confirm_failed 确认失败</span>
           <span class="pill red">send_failed 发送失败</span>
@@ -248,9 +259,11 @@
         <ul>
           <li>系统交易消息不触发自动回复</li>
           <li>旧会话超过 1 天不处理</li>
+          <li>所有付款触发都核实订单归属，系统卡片不例外</li>
+          <li><code>mark_sending</code> 原子认领，避免双发</li>
           <li>先确认发货，再发送卡密</li>
           <li>失败可回滚，状态终态化</li>
-          <li>推送 + 轮询双通道互补</li>
+          <li>Cookie 密钥与数据库分开备份</li>
         </ul>
       </div>
     </aside>
@@ -258,7 +271,7 @@
 
   <div class="footer">
     <span>依据当前仓库实现整理 · 适合运维 / 开发 / 交接阅读</span>
-    <span>2026-10-28 · xianyu-auto-reply</span>
+    <span>2026-10-30 · xianyu-auto-reply</span>
   </div>
 </body>
 </html>
