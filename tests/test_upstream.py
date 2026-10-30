@@ -105,6 +105,9 @@ UPSTREAM_RULE = {
 ORDER = {"commonData": {"orderId": "2503688126356636370", "orderStatus": "待发货"},
          "priceVO": {"actualPayFee": "10.00"}}
 
+#: 订单状态可核实，但平台没返回价格：用于测试固定天数 / 金额缺失分支
+NO_PRICE_ORDER = {"commonData": {"orderId": "2503688126356636370", "orderStatus": "待发货"}}
+
 
 async def build(db: Database, provisioner, order=ORDER):
     account_id = await db.upsert_account("主号", "unb=2202640918079; _m_h5_tk=t_1")
@@ -112,6 +115,18 @@ async def build(db: Database, provisioner, order=ORDER):
     worker = AccountWorker(db, account, DeliveryEngine(db), provisioner)
     worker.client = FakeClient(order)
     return worker, account_id
+
+
+async def test_mark_sending_is_atomic_and_blocks_duplicate(db):
+    """两条触发路径同时抢同一单，只能有一个 mark_sending 成功。"""
+    fields = {"account_id": 1, "order_id": "claim-1", "item_id": "i1",
+              "buyer_id": "b1", "buyer_name": "买家", "status": "sending"}
+    assert await db.mark_sending(**fields) is True
+    assert await db.mark_sending(**fields) is False
+
+    await db.record_order(account_id=1, order_id="claim-1", item_id="i1",
+                          buyer_id="b1", buyer_name="买家", status="delivered")
+    assert await db.mark_sending(**fields) is False
 
 
 async def test_upstream_delivery_creates_card_and_sends(db):
@@ -405,7 +420,7 @@ async def test_upstream_rejects_amount_over_limit(db, monkeypatch):
 async def test_upstream_missing_order_data(db):
     await db.save_rule(dict(UPSTREAM_RULE))
     provisioner = FakeProvisioner()
-    worker, _ = await build(db, provisioner, order=None)
+    worker, _ = await build(db, provisioner, order=NO_PRICE_ORDER)
     await worker._on_frame(paid_frame())
 
     assert provisioner.calls == []
@@ -444,7 +459,7 @@ async def test_fixed_days_works_without_order_amount(db):
     """规则里填了固定天数时，查不到订单金额也能发货。"""
     await db.save_rule({**UPSTREAM_RULE, "duration_mode": "fixed", "fixed_days": 5})
     provisioner = FakeProvisioner()
-    worker, _ = await build(db, provisioner, order=None)
+    worker, _ = await build(db, provisioner, order=NO_PRICE_ORDER)
 
     await worker._on_frame(paid_frame())
 
@@ -459,7 +474,7 @@ async def test_fixed_zero_days_is_permanent_and_works_without_amount(db):
     """固定 0 天 = 永久卡；不依赖订单金额，也允许 0 天建卡。"""
     await db.save_rule({**UPSTREAM_RULE, "duration_mode": "fixed", "fixed_days": 0})
     provisioner = FakeProvisioner()
-    worker, _ = await build(db, provisioner, order=None)
+    worker, _ = await build(db, provisioner, order=NO_PRICE_ORDER)
 
     await worker._on_frame(paid_frame())
 

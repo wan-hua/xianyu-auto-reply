@@ -53,6 +53,9 @@ IM_UA = UA + " DingTalk(2.1.5) OS(Windows/10) Browser(Chrome/133.0.0.0) DingWeb/
 
 #: 换取 IM token 的接口；_m_h5_tk 刷新接口（参考 xianyu-pilot / Java refreshMH5Tk）
 TOKEN_API = "mtop.taobao.idlemessage.pc.login.token"
+#: 登录态自检只认业务接口；passport hasLogin.do 对有效/垃圾 Cookie 返回同一行，
+#: 不能作为失效判据。
+LOGIN_STATE_API = "mtop.idle.web.user.page.nav"
 REFRESH_MH5TK_API = "mtop.gaia.nodejs.gaia.idle.data.gw.v2.index.get"
 
 #: accessToken 进程内缓存：unb -> (token, _m_h5_tk, expire_at)。
@@ -498,7 +501,9 @@ class XianyuClient:
         text = resp.text or ""
         if _is_risk_control(text):
             raise RiskControl("Cookie 保活触发闲鱼风控")
-        if _is_session_expired(text) or '"haslogin":false' in text.replace(" ", "").lower():
+        # 这个接口对有效 Cookie 也会回「登录态已失效」，不能拿这句话判断过期；
+        # 只有明确 SESSION_EXPIRED / hasLogin:false 才停。
+        if "SESSION_EXPIRED" in text.upper() or '"haslogin":false' in text.replace(" ", "").lower():
             raise CookieExpired("Cookie 保活返回会话已过期")
         if resp.status_code != 200:
             logger.warning("Cookie 保活返回 HTTP %s", resp.status_code)
@@ -506,8 +511,16 @@ class XianyuClient:
 
         self._merge_set_cookies(resp)
         await self._notify_cookie_refresh()
-        logger.debug("Cookie 保活成功（账号 %s）", self.user_id)
+        logger.debug("Cookie 保活完成（账号 %s）", self.user_id)
         return True
+
+    async def verify_login(self) -> bool:
+        """用业务接口确认登录态还有效；失效由 mtop() 抛 CookieExpired。"""
+        payload = await self.mtop(LOGIN_STATE_API, {})
+        ret = " ".join(str(x) for x in (payload.get("ret") or []))
+        if "SUCCESS" in ret.upper():
+            return True
+        raise XianyuError(f"登录态自检未通过：{ret or payload}")
 
     def invalidate_im_token(self) -> None:
         """清掉本账号缓存的 accessToken（Cookie/连接出问题时调用）。"""

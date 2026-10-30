@@ -46,7 +46,7 @@ async def client(tmp_path, monkeypatch):
     db = Database(tmp_path / "web.db")
     app = create_app(db=db, manager=StubManager(db))
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as ac:
         async with app.router.lifespan_context(app):
             yield ac
 
@@ -330,7 +330,7 @@ async def test_k2018_config_survives_restart(tmp_path, monkeypatch):
 
     app = create_app(db=db, manager=StubManager(db))
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as ac:
         async with app.router.lifespan_context(app):
             cfg = (await ac.get("/api/config")).json()["k2018"]
     assert cfg["ready"] is True

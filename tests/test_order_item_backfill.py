@@ -94,7 +94,9 @@ async def test_item_id_backfilled_from_order(db):
         "content": "卡密：{card}", "auto_confirm": True, "priority": 0, "remark": "",
         "software_id": "B4ADC92FDF7240398D8A80A4176C80BD", "duration_mode": "per_amount", "fixed_days": 0, "days_per_cny": 1.0,
     })
-    order = {"commonData": {"orderId": ORDER_ID, "itemId": ITEM_ID},
+    order = {"commonData": {"orderId": ORDER_ID, "orderStatus": "待发货",
+                           "itemId": ITEM_ID},
+             "buyerInfoVO": {"buyerId": "3149637063"},
              "priceVO": {"actualPayFee": "1.00"}}
     worker, provisioner = await build(db, order)
 
@@ -117,7 +119,9 @@ async def test_no_backfill_when_rule_is_wildcard(db):
         "content": "{card}", "auto_confirm": False, "priority": 0, "remark": "",
         "software_id": "B4ADC92FDF7240398D8A80A4176C80BD", "duration_mode": "per_amount", "fixed_days": 0, "days_per_cny": 1.0,
     })
-    order = {"commonData": {"orderId": ORDER_ID, "itemId": ITEM_ID},
+    order = {"commonData": {"orderId": ORDER_ID, "orderStatus": "待发货",
+                           "itemId": ITEM_ID},
+             "buyerInfoVO": {"buyerId": "3149637063"},
              "priceVO": {"actualPayFee": "1.00"}}
     worker, provisioner = await build(db, order)
 

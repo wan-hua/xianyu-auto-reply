@@ -19,6 +19,7 @@ def make_message(**overrides):
         "item_id": "900052644277",
         "order_id": "2503688126356636370",
         "is_system_card": True,
+        "order_verified": True,
     }
     data.update(overrides)
     return IncomingMessage(**data)
@@ -124,7 +125,10 @@ async def test_typed_paid_text_from_buyer_does_not_deliver(db):
 
     engine = DeliveryEngine(db)
     # 带订单号但没核实过：被鉴权条文拦下
-    typed = await engine.decide(1, make_message(is_system_card=False, order_id="2503688126356636370"))
+    typed = await engine.decide(
+        1, make_message(is_system_card=False, order_verified=False,
+                        order_id="2503688126356636370")
+    )
     assert not typed.should_deliver
     assert "核实" in typed.reason
     # 连订单号都没有：更早一步就被拦

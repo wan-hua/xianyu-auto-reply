@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -15,6 +16,11 @@ from pathlib import Path
 from typing import Any
 
 import aiosqlite
+
+from .config import settings
+from .secrets import CookieVault
+
+logger = logging.getLogger(__name__)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts (
@@ -224,6 +230,12 @@ class Database:
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
+        key_path = settings.cookie_key_path
+        if not settings.cookie_key_explicit:
+            key_path = self.path.parent / "cookie.key"
+        self.cookie_vault = CookieVault(
+            key_path, enabled=settings.cookie_encryption
+        )
 
     async def connect(self) -> aiosqlite.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -241,8 +253,32 @@ class Database:
             await conn.commit()
             await _apply_migrations(conn)
             await _backfill_message_types(conn)
+            await self._migrate_cookie_encryption(conn)
         finally:
             await conn.close()
+
+    async def _migrate_cookie_encryption(self, conn: aiosqlite.Connection) -> None:
+        """把历史明文 Cookie 就地加密；解密失败的数据保留原样并暴露错误。"""
+        if not settings.cookie_encryption:
+            return
+        from .secrets import is_encrypted
+
+        cur = await conn.execute("SELECT id, cookie FROM accounts WHERE cookie != ''")
+        rows = await cur.fetchall()
+        for row in rows:
+            raw = str(row["cookie"] or "")
+            if not raw or is_encrypted(raw):
+                continue
+            try:
+                encrypted = self.cookie_vault.encrypt(raw)
+            except Exception as exc:  # 密钥不可用时不阻塞启动，但绝不静默写坏
+                logger.error("账号 %s Cookie 加密失败：%s", row["id"], exc)
+                continue
+            await conn.execute(
+                "UPDATE accounts SET cookie = ?, updated_at = ? WHERE id = ?",
+                (encrypted, now_iso(), row["id"]),
+            )
+        await conn.commit()
 
     # ---------------------------------------------------------------- 通用
 
@@ -297,27 +333,42 @@ class Database:
 
     # ---------------------------------------------------------------- 账号
 
+    def _decrypt_account(self, row: dict[str, Any] | None) -> dict[str, Any] | None:
+        """把账号行里的 Cookie 解密；坏数据返回空 Cookie 并带 cookie_error。"""
+        if row is None:
+            return None
+        raw = str(row.get("cookie") or "")
+        if raw.startswith("enc:"):
+            plain = self.cookie_vault.decrypt(raw)
+            row["cookie"] = plain
+            if not plain:
+                row["cookie_error"] = self.cookie_vault.last_error or "Cookie 解密失败"
+        return row
+
     async def list_accounts(self, only_enabled: bool = False) -> list[dict[str, Any]]:
         sql = "SELECT * FROM accounts"
         if only_enabled:
             sql += " WHERE enabled = 1"
-        return await self.fetch_all(sql + " ORDER BY id")
+        rows = await self.fetch_all(sql + " ORDER BY id")
+        return [self._decrypt_account(row) or {} for row in rows]
 
     async def get_account(self, account_id: int) -> dict[str, Any] | None:
-        return await self.fetch_one("SELECT * FROM accounts WHERE id = ?", (account_id,))
+        row = await self.fetch_one("SELECT * FROM accounts WHERE id = ?", (account_id,))
+        return self._decrypt_account(row)
 
     async def upsert_account(self, name: str, cookie: str, remark: str = "", enabled: bool = True) -> int:
         ts = now_iso()
+        stored = self.cookie_vault.encrypt(cookie) if cookie else ""
         existing = await self.fetch_one("SELECT id FROM accounts WHERE name = ?", (name,))
         if existing:
             await self.execute(
                 "UPDATE accounts SET cookie = ?, remark = ?, enabled = ?, updated_at = ? WHERE id = ?",
-                (cookie, remark, int(enabled), ts, existing["id"]),
+                (stored, remark, int(enabled), ts, existing["id"]),
             )
             return int(existing["id"])
         return await self.execute(
             "INSERT INTO accounts (name, cookie, remark, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (name, cookie, remark, int(enabled), ts, ts),
+            (name, stored, remark, int(enabled), ts, ts),
         )
 
     async def update_account_cookie(self, account_id: int, cookie: str) -> None:
@@ -330,7 +381,7 @@ class Database:
             return
         await self.execute(
             "UPDATE accounts SET cookie = ?, updated_at = ? WHERE id = ?",
-            (cookie, now_iso(), account_id),
+            (self.cookie_vault.encrypt(cookie), now_iso(), account_id),
         )
 
     async def delete_account(self, account_id: int) -> None:
@@ -566,37 +617,146 @@ class Database:
             raise ValueError(f"不允许的列名：{sorted(unknown)}")
         return list(fields)
 
-    async def record_order(self, **fields: Any) -> int:
-        """记录一次发货。
+    #: mark_sending 不允许覆盖的状态：已经发出、结果未知，或正由另一条路径发送。
+    _SENDING_CLAIM_BLOCKED = frozenset({
+        "delivered", "sending", "send_unknown", "topup_unknown",
+    })
 
-        同一 (账号, 订单号) 只保留一行：重试时覆盖上一次的失败记录，
-        这样"哪个订单还没发出去"永远用一条 SQL 就能查干净。
+    async def mark_sending(self, **fields: Any) -> bool:
+        """原子认领发货：把订单从「可重试」推进到 sending。
+
+        两条触发路径（IM 推送 + 订单轮询）各自决策、各自锁卡后，都调
+        record_order 写 sending 时谁也拦不住谁，最后同一单会发两张卡。
+        这里用 BEGIN IMMEDIATE + 状态条件更新做认领：
+        delivered / sending / send_unknown 一律拒绝，失败状态允许重试。
+        返回 True 表示本次抢到了发送权。
         """
+        fields["status"] = "sending"
         fields.setdefault("created_at", now_iso())
+        names = self._checked_columns(fields, self._ORDER_COLUMNS)
         account_id = fields.get("account_id")
         order_id = fields.get("order_id")
 
-        if order_id:
-            existing = await self.fetch_one(
-                "SELECT id FROM orders WHERE account_id = ? AND order_id = ?", (account_id, order_id)
+        if not order_id:
+            columns = ", ".join(names)
+            placeholders = ", ".join("?" for _ in names)
+            await self.execute(
+                f"INSERT INTO orders ({columns}) VALUES ({placeholders})",  # noqa: S608
+                tuple(fields.values()),
             )
-            if existing:
-                names = self._checked_columns(fields, self._ORDER_COLUMNS)
-                assignments = ", ".join(f"{key} = ?" for key in names if key != "account_id")
-                values = tuple(value for key, value in fields.items() if key != "account_id")
-                await self.execute(
-                    f"UPDATE orders SET {assignments} WHERE id = ?",  # noqa: S608 - 列名已过白名单
-                    (*values, existing["id"]),
+            return True
+
+        conn = await self.connect()
+        try:
+            await conn.execute("BEGIN IMMEDIATE")
+            cur = await conn.execute(
+                "SELECT id, status FROM orders WHERE account_id = ? AND order_id = ?",
+                (account_id, order_id),
+            )
+            existing = await cur.fetchone()
+            if existing is None:
+                columns = ", ".join(names)
+                placeholders = ", ".join("?" for _ in names)
+                await conn.execute(
+                    f"INSERT INTO orders ({columns}) VALUES ({placeholders})",  # noqa: S608
+                    tuple(fields.values()),
                 )
+                await conn.commit()
+                return True
+
+            previous_status = str(existing["status"] or "")
+            if previous_status in self._SENDING_CLAIM_BLOCKED:
+                await conn.rollback()
+                return False
+
+            update_fields = dict(fields)
+            update_fields.pop("created_at", None)
+            assignments = ", ".join(
+                f"{key} = ?" for key in update_fields if key != "account_id"
+            )
+            values = tuple(
+                value for key, value in update_fields.items() if key != "account_id"
+            )
+            cur = await conn.execute(
+                f"UPDATE orders SET {assignments} WHERE id = ? AND status = ?",  # noqa: S608
+                (*values, int(existing["id"]), previous_status),
+            )
+            if not (cur.rowcount or 0):
+                await conn.rollback()
+                return False
+            await conn.commit()
+            return True
+        except Exception:
+            await conn.rollback()
+            raise
+        finally:
+            await conn.close()
+
+    async def record_order(self, **fields: Any) -> int:
+        """记录一次发货。
+
+        同一 (账号, 订单号) 只保留一行；「查 + 写」放在同一个 BEGIN IMMEDIATE
+        写事务里，避免推送和轮询同时 INSERT 撞唯一索引，导致发货后被误判失败。
+        """
+        fields.setdefault("created_at", now_iso())
+        names = self._checked_columns(fields, self._ORDER_COLUMNS)
+        account_id = fields.get("account_id")
+        order_id = fields.get("order_id")
+
+        if not order_id:
+            columns = ", ".join(names)
+            placeholders = ", ".join("?" for _ in names)
+            return await self.execute(
+                f"INSERT INTO orders ({columns}) VALUES ({placeholders})",  # noqa: S608
+                tuple(fields.values()),
+            )
+
+        conn = await self.connect()
+        try:
+            await conn.execute("BEGIN IMMEDIATE")
+            cur = await conn.execute(
+                "SELECT id, status, detail FROM orders WHERE account_id = ? AND order_id = ?",
+                (account_id, order_id),
+            )
+            existing = await cur.fetchone()
+            if existing is not None:
+                update_fields = dict(fields)
+                previous_status = str(existing["status"] or "")
+                if (
+                    previous_status == "blocked"
+                    and update_fields.get("status") != "blocked"
+                    and "detail" in update_fields
+                ):
+                    update_fields["detail"] = (
+                        str(update_fields.get("detail") or "")
+                        + "（此前曾拦截：" + str(existing["detail"] or "") + "）"
+                    )
+                assignments = ", ".join(
+                    f"{key} = ?" for key in update_fields if key != "account_id"
+                )
+                values = tuple(
+                    value for key, value in update_fields.items() if key != "account_id"
+                )
+                await conn.execute(
+                    f"UPDATE orders SET {assignments} WHERE id = ?",  # noqa: S608
+                    (*values, int(existing["id"])),
+                )
+                await conn.commit()
                 return int(existing["id"])
 
-        names = self._checked_columns(fields, self._ORDER_COLUMNS)
-        columns = ", ".join(names)
-        placeholders = ", ".join("?" for _ in names)
-        return await self.execute(
-            f"INSERT INTO orders ({columns}) VALUES ({placeholders})",  # noqa: S608 - 列名已过白名单
-            tuple(fields.values()),
-        )
+            columns = ", ".join(names)
+            placeholders = ", ".join("?" for _ in names)
+            cur = await conn.execute(
+                f"INSERT INTO orders ({columns}) VALUES ({placeholders})",  # noqa: S608
+                tuple(fields.values()),
+            )
+            await conn.commit()
+            return int(cur.lastrowid or 0)
+        except Exception:
+            await conn.rollback()
+            raise
+        finally:
+            await conn.close()
 
     async def list_orders(self, limit: int = 100) -> list[dict[str, Any]]:
         return await self.fetch_all("SELECT * FROM orders ORDER BY id DESC LIMIT ?", (limit,))
@@ -820,6 +980,40 @@ class Database:
                 [(account_id, key, ts) for key in keys],
             )
             await conn.commit()
+        finally:
+            await conn.close()
+
+    async def unmark_messages_seen(self, account_id: int, keys: Iterable[str]) -> int:
+        """撤销「已处理」标记；只在消息处理异常路径使用。"""
+        keys = [k for k in keys if k]
+        if not keys:
+            return 0
+        placeholders = ", ".join("?" for _ in keys)
+        conn = await self.connect()
+        try:
+            cur = await conn.execute(
+                f"DELETE FROM seen_messages WHERE account_id = ? AND msg_key IN ({placeholders})",  # noqa: S608
+                (account_id, *keys),
+            )
+            changed = cur.rowcount or 0
+            await conn.commit()
+            return changed
+        finally:
+            await conn.close()
+
+    async def prune_history(self, days: int) -> int:
+        """删除 N 天前的消息流水；不删 seen_messages/reply_hits，避免重复回复。"""
+        if days <= 0:
+            return 0
+        conn = await self.connect()
+        try:
+            cur = await conn.execute(
+                "DELETE FROM messages WHERE created_at < datetime('now', 'localtime', ?)",
+                (f"-{int(days)} days",),
+            )
+            deleted = cur.rowcount or 0
+            await conn.commit()
+            return deleted
         finally:
             await conn.close()
 

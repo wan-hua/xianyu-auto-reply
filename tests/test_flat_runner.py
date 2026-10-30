@@ -26,7 +26,12 @@ class FakeClient:
         self.confirmed: list[str] = []
         self.acked: list[dict] = []
         self.websocket = self
-        self.order = {"priceVO": {"actualPayFee": "1.00"}}
+        self.order = {
+            "commonData": {"orderId": ORDER_ID, "orderStatus": "待发货",
+                           "itemId": ITEM_ID},
+            "buyerInfoVO": {"buyerId": BUYER, "userNick": "买家"},
+            "priceVO": {"actualPayFee": "1.00"},
+        }
 
     async def ack(self, ws, frame):
         self.acked.append(frame)

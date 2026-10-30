@@ -63,7 +63,7 @@ async def call(app, client_host, method, path, **kwargs):
     # raise_app_exceptions=False：让 500 走我们自己的 handler，而不是在测试里炸开
     transport = httpx.ASGITransport(app=app, client=(client_host, 5555),
                                     raise_app_exceptions=False)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as ac:
         async with app.router.lifespan_context(app):
             return await ac.request(method, path, **kwargs)
 
@@ -83,10 +83,37 @@ async def test_loopback_still_works_without_token(tmp_path, monkeypatch):
     assert res.status_code == 200
 
 
-async def test_remote_allowed_when_explicitly_enabled(tmp_path, monkeypatch):
+async def test_remote_allow_flag_without_token_is_fail_closed(tmp_path, monkeypatch):
+    """ALLOW_REMOTE 只放宽来源、不校验口令；没口令时仍然必须拒绝。"""
     app, _ = make_app(tmp_path, monkeypatch, allow_remote=True)
     res = await call(app, "203.0.113.9", "GET", "/api/orders")
-    assert res.status_code == 200
+    assert res.status_code == 401
+    assert "XY_ADMIN_TOKEN" in res.json()["detail"]
+
+
+async def test_bad_host_is_rejected(tmp_path, monkeypatch):
+    app, _ = make_app(tmp_path, monkeypatch)
+    res = await call(app, "127.0.0.1", "GET", "/api/orders",
+                     headers={"Host": "evil.example"})
+    assert res.status_code == 400
+
+
+async def test_cross_site_write_is_rejected(tmp_path, monkeypatch):
+    app, _ = make_app(tmp_path, monkeypatch)
+    res = await call(
+        app, "127.0.0.1", "POST", "/api/accounts",
+        json={"name": "x", "cookie": "unb=1; _m_h5_tk=t_1"},
+        headers={"Origin": "https://evil.example"},
+    )
+    assert res.status_code == 403
+
+
+async def test_security_headers_are_set(tmp_path, monkeypatch):
+    app, _ = make_app(tmp_path, monkeypatch)
+    res = await call(app, "127.0.0.1", "GET", "/")
+    assert res.headers["x-frame-options"] == "DENY"
+    assert res.headers["x-content-type-options"] == "nosniff"
+    assert "default-src 'self'" in res.headers["content-security-policy"]
 
 
 async def test_token_is_enforced_everywhere(tmp_path, monkeypatch):

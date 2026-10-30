@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import logging
 import re
+import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -153,6 +155,47 @@ def social_view() -> dict[str, Any]:
     }
 
 
+class _RateLimiter:
+    """进程内固定窗口限流；单进程部署够用，重启清零。"""
+
+    def __init__(self, limit: int, window: float, *, max_keys: int = 2048) -> None:
+        self.limit = limit
+        self.window = window
+        self.max_keys = max_keys
+        self._hits: dict[str, tuple[float, int]] = {}
+
+    def blocked_for(self, key: str) -> float:
+        entry = self._hits.get(key)
+        if entry is None:
+            return 0.0
+        started, count = entry
+        elapsed = time.monotonic() - started
+        if elapsed >= self.window:
+            self._hits.pop(key, None)
+            return 0.0
+        return (self.window - elapsed) if count >= self.limit else 0.0
+
+    def hit(self, key: str) -> None:
+        now = time.monotonic()
+        if len(self._hits) > self.max_keys:
+            self._hits.clear()
+        started, count = self._hits.get(key, (now, 0))
+        if now - started >= self.window:
+            started, count = now, 0
+        self._hits[key] = (started, count + 1)
+
+    def reset(self, key: str) -> None:
+        self._hits.pop(key, None)
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return False
+    return True
+
+
 def create_app(db: Database | None = None, manager: WorkerManager | None = None) -> FastAPI:
     database = db or Database(settings.db_path)
 
@@ -178,6 +221,52 @@ def create_app(db: Database | None = None, manager: WorkerManager | None = None)
     app = FastAPI(title="闲鱼自动发货工具", version="0.1.0", lifespan=lifespan)
     app.state.db = database
     app.state.qr = QrLoginManager()
+
+    _ALLOWED_HOSTS = frozenset(
+        {"127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0", "[::]"}  # noqa: S104
+        | {part.strip().lower() for part in settings.allowed_hosts.split(",") if part.strip()}
+        | {settings.host.lower()}
+    )
+
+    def _host_ok(request: Request) -> bool:
+        raw = (request.headers.get("host") or "").strip().lower()
+        if not raw:
+            return True
+        if raw.startswith("["):
+            host = raw.split("]")[0] + "]"
+        elif ":" in raw:
+            host = raw.split(":")[0]
+        else:
+            host = raw
+        return host in _ALLOWED_HOSTS or _is_ip_literal(host)
+
+    @app.middleware("http")
+    async def _guard_requests(request: Request, call_next):
+        """Host / 跨站 / 安全响应头；挡 DNS rebinding 与 CSRF。"""
+        if not _host_ok(request):
+            logger.warning("拒绝可疑 Host 的请求：%s %s", request.method, request.headers.get("host"))
+            return JSONResponse(
+                status_code=400,
+                content={"detail": "Host 不在允许列表里。用域名访问请在 XY_ALLOWED_HOSTS 中配置"},
+            )
+        if request.method not in ("GET", "HEAD", "OPTIONS") and not _same_origin(request):
+            logger.warning("拒绝跨站写请求：%s %s", request.method, request.url.path)
+            return JSONResponse(status_code=403, content={"detail": "跨站请求被拒绝"})
+
+        response = await call_next(request)
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; "
+            "script-src 'self' 'unsafe-inline'; connect-src 'self'; "
+            "frame-ancestors 'none'; base-uri 'none'",
+        )
+        if request.url.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store")
+        return response
+
     #: session_id -> 用户填的账号名/备注，扫码成功后用来建账号
     _pending: dict[str, LoginIn] = {}
 
@@ -188,6 +277,32 @@ def create_app(db: Database | None = None, manager: WorkerManager | None = None)
         host = (request.client.host if request.client else "") or ""
         return host in ("127.0.0.1", "::1", "localhost") or host.startswith("127.")
 
+    def _client_ip(request: Request) -> str:
+        return (request.client.host if request.client else "") or "-"
+
+    auth_failures = _RateLimiter(limit=10, window=60.0)
+    outbound_calls = _RateLimiter(limit=10, window=60.0)
+
+    def _throttle_outbound(request: Request, what: str) -> None:
+        key = f"{what}:{_client_ip(request)}"
+        wait = outbound_calls.blocked_for(key)
+        if wait > 0:
+            raise HTTPException(
+                status_code=429,
+                detail=f"{what} 调用太频繁，请 {int(wait) + 1} 秒后再试",
+                headers={"Retry-After": str(int(wait) + 1)},
+            )
+        outbound_calls.hit(key)
+
+    def _same_origin(request: Request) -> bool:
+        if request.headers.get("sec-fetch-site", "").lower() == "cross-site":
+            return False
+        origin = request.headers.get("origin")
+        if not origin:
+            return True
+        expected_host = (request.headers.get("host") or "").lower()
+        return origin.lower().split("://", 1)[-1] == expected_host
+
     async def require_admin(
         request: Request,
         x_admin_token: str | None = Header(default=None),
@@ -197,9 +312,10 @@ def create_app(db: Database | None = None, manager: WorkerManager | None = None)
 
         行为：
           * 配了 XY_ADMIN_TOKEN → 必须带对的口令（X-Admin-Token 头，
-            或 Authorization: Bearer <口令>）。
-          * 没配口令 → 只放行本机来源；非本机一律 401，
-            除非显式打开 XY_ADMIN_ALLOW_REMOTE。
+            或 Authorization: Bearer <口令>），错误次数有限流。
+          * 没配口令 → **只**放行本机来源，非本机一律 401。
+            XY_ADMIN_ALLOW_REMOTE 在这里不生效：它只放宽来源、不校验口令；
+            两者都不配就等于把后台交给任何人，这种组合不能放行。
 
         为什么默认要拦：这些接口能改账号 Cookie、读买家昵称、导出卡密、
         删规则。以前「没配口令 = 谁都能调」，只要放到反代后面就是一扇敞开的门。
@@ -210,16 +326,28 @@ def create_app(db: Database | None = None, manager: WorkerManager | None = None)
 
         expected = settings.admin_token
         if expected:
-            # 恒定时间比较：普通 != 会按「第几个字符不同」泄漏时间差
-            if not hmac.compare_digest(token, expected):
+            fail_key = f"auth:{_client_ip(request)}"
+            wait = auth_failures.blocked_for(fail_key)
+            if wait > 0:
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"口令错误次数过多，请 {int(wait) + 1} 秒后再试",
+                    headers={"Retry-After": str(int(wait) + 1)},
+                )
+            # compare_digest 不接受含非 ASCII 的 str，统一比 bytes
+            if not hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
+                auth_failures.hit(fail_key)
+                logger.warning("管理口令错误（来源 %s）", _client_ip(request))
                 raise HTTPException(status_code=401, detail="管理口令错误")
+            auth_failures.reset(fail_key)
             return
 
-        if settings.admin_allow_remote or _is_loopback(request):
+        if _is_loopback(request):
             return
         raise HTTPException(
             status_code=401,
-            detail="未配置 XY_ADMIN_TOKEN，管理接口只允许本机访问；"
+            detail="未配置 XY_ADMIN_TOKEN，管理接口只允许本机访问"
+                   "（XY_ADMIN_ALLOW_REMOTE 只放宽来源、不校验口令，没口令时不会生效）；"
                    "请在 .env 里设置 XY_ADMIN_TOKEN 后再远程使用",
         )
 
@@ -249,8 +377,13 @@ def create_app(db: Database | None = None, manager: WorkerManager | None = None)
 
     @app.post("/api/accounts", dependencies=guard)
     async def save_account(payload: AccountIn, request: Request) -> dict[str, Any]:
-        cookie = payload.cookie.strip()
-        if not cookie or cookie == "***":
+        from .sign import sanitize_cookie_string
+
+        raw_cookie = payload.cookie.strip()
+        cookie = "" if not raw_cookie or raw_cookie == "***" else sanitize_cookie_string(raw_cookie)
+        if raw_cookie and raw_cookie != "***" and not cookie:
+            raise HTTPException(status_code=400, detail="Cookie 格式无效：至少需要 name=value")
+        if not cookie or raw_cookie == "***":
             # 只改备注/开关时前端拿不到原 Cookie，沿用数据库里的旧值
             existing = await database.fetch_one(
                 "SELECT cookie FROM accounts WHERE name = ?", (payload.name,)
@@ -284,6 +417,7 @@ def create_app(db: Database | None = None, manager: WorkerManager | None = None)
     @app.post("/api/login/start", dependencies=guard)
     async def login_start(payload: LoginIn, request: Request) -> dict[str, Any]:
         """生成一个闲鱼登录二维码，返回会话 id。"""
+        _throttle_outbound(request, "生成二维码")
         qr = _qr(request)
         session_id = uuid.uuid4().hex
         try:
@@ -331,10 +465,15 @@ def create_app(db: Database | None = None, manager: WorkerManager | None = None)
             _pending.pop(session_id, None)
 
         if session.status == "CONFIRMED" and session.cookie and not session.error:
+            from .sign import sanitize_cookie_string
+
+            cookie = sanitize_cookie_string(session.cookie)
+            if not cookie:
+                raise HTTPException(status_code=502, detail="扫码返回的 Cookie 格式无效")
             pending = _pending.pop(session_id, None)
             name = pending.name if pending else (session.nick or "闲鱼账号")
             remark = pending.remark if pending else ""
-            account_id = await database.upsert_account(name, session.cookie, remark, True)
+            account_id = await database.upsert_account(name, cookie, remark, True)
             await qr.cancel(session_id)
             await mgr(request).sync()
             result.update({"account_id": account_id, "nick": session.nick, "unb": session.unb})
@@ -418,8 +557,9 @@ def create_app(db: Database | None = None, manager: WorkerManager | None = None)
         return {"ok": True}
 
     @app.get("/api/accounts/{account_id}/items", dependencies=guard)
-    async def list_account_items(account_id: int) -> list[dict[str, Any]]:
+    async def list_account_items(account_id: int, request: Request) -> list[dict[str, Any]]:
         """拉这个账号「在售」的商品，方便在规则里选商品 ID 而不是手抄。"""
+        _throttle_outbound(request, "拉商品列表")
         account = await database.get_account(account_id)
         if account is None or not account["cookie"]:
             raise HTTPException(status_code=404, detail="账号不存在或没有 Cookie")

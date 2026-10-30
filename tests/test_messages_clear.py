@@ -35,7 +35,7 @@ async def test_clear_messages_endpoint(tmp_path, monkeypatch):
 
     app = create_app(db=db, manager=StubManager(db))
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as ac:
         async with app.router.lifespan_context(app):
             res = await ac.delete("/api/messages")
             assert res.status_code == 200

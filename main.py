@@ -80,6 +80,9 @@ def main() -> None:
         port=settings.port,
         log_level=settings.log_level.lower(),
         log_config=None,  # 让 uvicorn 用我们配好的 root logger，别自己再建一套
+        # 管理接口的 _client_ip 要拿真实对端；不要让客户端自带 X-Forwarded-For
+        # 冒充来源。反代部署时由 Nginx 负责访问控制，管理 token 仍然必填。
+        proxy_headers=False,
     )
 
 

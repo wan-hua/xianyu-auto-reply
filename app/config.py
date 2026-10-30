@@ -124,6 +124,18 @@ class Settings:
     #: 没配 XY_ADMIN_TOKEN 时，是否允许非本机来源访问管理接口。
     #: 默认 False：管理接口能改 Cookie、读卡密、删规则，绝不能默认敞开。
     admin_allow_remote: bool = field(default_factory=lambda: _bool("XY_ADMIN_ALLOW_REMOTE", False))
+    #: 管理后台额外允许的 Host（逗号分隔）。挂反代用域名访问时必须加域名，
+    #: 否则 Host 校验会挡掉；纯 IP 访问仍放行。
+    allowed_hosts: str = field(default_factory=lambda: os.getenv("XY_ALLOWED_HOSTS", ""))
+    #: 账号 Cookie AES-256-GCM 加密落库；默认开启。
+    cookie_encryption: bool = field(default_factory=lambda: _bool("XY_COOKIE_ENCRYPTION", True))
+    #: 密钥文件；未显式配置时跟随数据库目录，避免测试/备份库误用生产密钥。
+    cookie_key_path: Path = field(
+        default_factory=lambda: Path(os.getenv("XY_COOKIE_KEY_FILE", str(BASE_DIR / "data" / "cookie.key")))
+    )
+    cookie_key_explicit: bool = field(
+        default_factory=lambda: bool(os.getenv("XY_COOKIE_KEY_FILE", "").strip())
+    )
     log_level: str = field(default_factory=lambda: os.getenv("XY_LOG_LEVEL", "INFO"))
     #: 日志文件路径。留空则只输出到控制台（交给 systemd / docker 收走）
     log_file: str = field(default_factory=lambda: os.getenv("XY_LOG_FILE", "./logs/server.log"))

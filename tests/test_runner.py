@@ -36,6 +36,15 @@ class FakeClient:
         self.confirmed.append(order_id)
         return True, "SUCCESS"
 
+    async def find_order(self, order_id):
+        return {
+            "commonData": {
+                "orderId": order_id, "orderStatus": "待发货",
+                "itemId": "900052644277",
+            },
+            "buyerInfoVO": {"buyerId": "3149637063", "userNick": "买家小王"},
+        }
+
     async def close(self):
         pass
 

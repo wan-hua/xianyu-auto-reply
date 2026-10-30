@@ -132,8 +132,11 @@ class FakeClient:
         return True, "SUCCESS"
 
     async def find_order(self, order_id):
-        # 规则用固定天数，不需要真去查金额；返回 None 走 fixed_days 分支
-        return None
+        # 规则用固定天数，不需要金额；但订单必须真实待发货，才能通过归属核实
+        return {
+            "commonData": {"orderId": order_id, "orderStatus": "待发货"},
+            "buyerInfoVO": {"buyerId": BUYER},
+        }
 
     async def close(self):
         pass

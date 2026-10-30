@@ -164,9 +164,18 @@ async def test_order_of_another_buyer_is_rejected(db):
     assert (await db.list_cards())[0]["status"] == "available"
 
 
-async def test_system_card_is_trusted_without_lookup(db):
-    """系统交易卡片来自交易链路，不需要再查一次订单。"""
+async def test_system_card_still_requires_order_lookup(db):
+    """卡片形态不等于订单归属可信：查不到订单时同样拒绝。"""
     worker = await build(db, orders=[])  # 故意让 find_order 查不到
+    await worker._on_frame(frame_with(card_payload()))
+
+    assert worker.client.sent == []
+    assert (await db.list_cards())[0]["status"] == "available"
+
+
+async def test_system_card_with_real_order_is_delivered(db):
+    """卡片 + 订单确实属于该买家，正常发货。"""
+    worker = await build(db, orders=[order()])
     await worker._on_frame(frame_with(card_payload()))
 
     assert len(worker.client.sent) == 1

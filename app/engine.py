@@ -224,13 +224,13 @@ class DeliveryEngine:
         # 「我已付款，等待你发货」买家自己也能在聊天框里打出来，
         # 只按文本判定等于把卡密池和上游 Key 交给任何人。
         #
-        # 两条可信来源：
-        #   1. 系统交易卡片（contentType=26 + dxCard/order_detail，买家造不出来）；
-        #   2. 真人文本，但 runner 已经拿订单号去闲鱼核实过（msg.order_verified）。
-        # 两种都要有订单号：没有订单号既不能去重，也不能核对归属。
+        # 唯一可信来源是 runner 拿订单号去闲鱼核实过（msg.order_verified）：
+        # 订单状态必须是「待发货」，且订单里的 buyerId 必须等于消息发送者。
+        # 卡片形态只能证明这条消息长得像交易卡片，不能证明订单属于当前买家：
+        # 转发别人的付款卡片、伪造 dxCard 负载都可能过形态判断。
         if not msg.order_id:
             return Decision("skip", "缺少订单号，不自动发货")
-        if not msg.is_system_card and not msg.order_verified:
+        if not msg.order_verified:
             return Decision("skip", AUTH_BLOCKED_REASON)
 
         if await self.db.delivered_order_exists(account_id, msg.order_id):

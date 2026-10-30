@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import random
+import re
 import time
 
 _CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
@@ -63,10 +64,44 @@ def now_ms() -> str:
     return str(int(time.time() * 1000))
 
 
+#: RFC6265 cookie-name token 集；不合法名字直接丢弃
+_COOKIE_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_COOKIE_MAX_LEN = 16 * 1024
+
+
+def sanitize_cookie_string(raw: str) -> str:
+    """清洗粘贴进来的 Cookie：去前缀、拆换行、拒绝控制字符和非法名字。
+
+    宽容格式（Cookie: 前缀、换行分隔），但不宽容内容：
+    值里出现 CR/LF/NUL 会直接丢弃该条，避免把响应头注入面带进请求头。
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if text.lower().startswith("cookie:"):
+        text = text[7:].strip()
+    if len(text) > _COOKIE_MAX_LEN:
+        text = text[:_COOKIE_MAX_LEN]
+    pairs: list[str] = []
+    for chunk in re.split(r"[;\n\r]+", text):
+        chunk = chunk.strip()
+        if not chunk or "=" not in chunk:
+            continue
+        name, value = chunk.split("=", 1)
+        name = name.strip()
+        value = value.strip()
+        if not _COOKIE_NAME_RE.match(name):
+            continue
+        if any(ord(ch) < 0x20 or ch == "\x7f" for ch in value):
+            continue
+        pairs.append(f"{name}={value}")
+    return "; ".join(pairs)
+
+
 def parse_cookies(cookie_str: str) -> dict[str, str]:
     """把浏览器复制出来的 Cookie 字符串解析成字典。"""
     cookies: dict[str, str] = {}
-    for chunk in (cookie_str or "").split(";"):
+    for chunk in sanitize_cookie_string(cookie_str).split(";"):
         chunk = chunk.strip()
         if not chunk or "=" not in chunk:
             continue

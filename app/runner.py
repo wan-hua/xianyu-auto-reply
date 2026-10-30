@@ -47,6 +47,9 @@ logger = logging.getLogger(__name__)
 BACKOFF = (5, 10, 30, 60, 120)
 #: 风控/滑块不是 Cookie 失效，退避要更长，避免把账号越撞越黑
 RISK_BACKOFF = (60, 180, 300, 600, 900)
+
+#: 同一条消息处理失败最多撤销 seen 重试几次
+SEEN_RETRY_LIMIT = 3
 #: 2018K 建卡/查单失败后的重试间隔（秒）；只重试一次，避免连续请求触发上游防护
 PROVISION_RETRY_DELAY = 10.0
 
@@ -121,6 +124,8 @@ class AccountWorker:
         self._name_backfilled: set[str] = set()
         #: 本次进程是否已经扫过「历史里叫买家」的旧记录
         self._names_repaired = False
+        #: (会话:消息 id) -> 处理失败次数，用于撤销 seen 标记限流
+        self._seen_failures: dict[str, int] = {}
 
     # ------------------------------------------------------------ 生命周期
 
@@ -324,6 +329,9 @@ class AccountWorker:
                 try:
                     if self.client is not None:
                         await self.client.keepalive()
+                        # hasLogin 不能判断登录态，必须再用业务接口自检一次；
+                        # 真失效会在 verify_login 里抛 CookieExpired。
+                        await self.client.verify_login()
                 except CookieExpired as exc:
                     self.status = "cookie_expired"
                     self.last_error = str(exc)
@@ -436,22 +444,42 @@ class AccountWorker:
 
     async def _process_incoming(self, msg: IncomingMessage, *,
                                 allow_auto_reply: bool = True) -> asyncio.Task[None] | None:
-        """一条买家消息的完整处理：记流水 → 自动回复 → 评估发货。
-
-        推送和「拉会话列表」两条路都走这里，保证行为一致。
-        allow_auto_reply=False 用于系统消息（系统提示卡片、评价提醒之类）：
-        照常记录、照常判断要不要发货，但不回那句「在的」。
-        """
-        # 推送和「拉会话列表」会拿到同一条消息（服务端 push 一份、列表里还有一份）。
-        # 以前只有拉取路径记 seen，于是同一条消息会被完整处理两遍：
-        # 消息流水重复、decide 白跑、once_per_chat=False 时还会真的回两遍。
-        # 两边用同一个键（会话:messageId），在这里统一挡住。
+        """去重 → 处理；处理异常时撤销 seen 标记，下一轮可重试。"""
         seen_key = f"{msg.chat_id}:{msg.message_id}" if msg.message_id else ""
         if seen_key:
             if await self.db.messages_seen(self.account_id, [seen_key]):
                 logger.debug("[%s] 消息 %s 已处理过，跳过", self.name, seen_key)
                 return None
             await self.db.mark_messages_seen(self.account_id, [seen_key])
+        try:
+            return await self._handle_incoming(msg, allow_auto_reply=allow_auto_reply)
+        except BaseException:
+            await self._forget_seen(seen_key)
+            raise
+
+    async def _forget_seen(self, seen_key: str) -> None:
+        """异常路径撤销去重标记；同一条消息连续失败超过 3 次就放弃。"""
+        if not seen_key:
+            return
+        attempts = self._seen_failures.get(seen_key, 0) + 1
+        if len(self._seen_failures) > 500:
+            self._seen_failures.clear()
+        self._seen_failures[seen_key] = attempts
+        if attempts > SEEN_RETRY_LIMIT:
+            logger.error("[%s] 消息 %s 已连续失败 %s 次，放弃重试",
+                         self.name, seen_key, attempts)
+            return
+        try:
+            await self.db.unmark_messages_seen(self.account_id, [seen_key])
+            logger.warning("[%s] 消息 %s 处理失败，已撤销去重标记，下一轮重试（第 %s 次）",
+                           self.name, seen_key, attempts)
+        except Exception as exc:
+            logger.warning("[%s] 撤销消息 %s 的去重标记失败：%s", self.name, seen_key, exc)
+
+    async def _handle_incoming(self, msg: IncomingMessage, *,
+                               allow_auto_reply: bool = True) -> asyncio.Task[None] | None:
+        """一条买家消息的完整处理：记流水 → 自动回复 → 评估发货。"""
+        seen_key = f"{msg.chat_id}:{msg.message_id}" if msg.message_id else ""
 
         # 旧会话保护：推送通道也可能补发很久以前的消息。
         # 超过保护窗口的消息只当没看见，不记流水、不自动回复、不触发发货。
@@ -493,8 +521,9 @@ class AccountWorker:
         # 付款卡片），拉取路径可以等（保证同一会话的回复按顺序发出去）。
         reply_task = await self._maybe_auto_reply(msg) if allow_auto_reply else None
 
-        # 真人打的字要先去闲鱼核实订单（系统卡片不受影响）
-        if msg.order_id and not msg.is_system_card and is_paid_trigger(msg.content):
+        # 所有付款触发都必须先去闲鱼核实订单，系统卡片也不例外：
+        # 卡片形态只能证明消息像交易卡片，不能证明订单属于当前买家。
+        if msg.order_id and is_paid_trigger(msg.content):
             msg.order_verified = await self._verify_order_pending(msg.order_id, msg.sender_id)
 
         # 配置成固定文案 / 卡密池的规则在 decide 里就把文案渲染好了，
@@ -1169,7 +1198,18 @@ class AccountWorker:
         顺便挡住另一种误发：卡片自带的 buyer id 和订单真正的买家对不上
         （多端同步、转发、脏数据），那种单发出去就是发给错的人。
         """
+        if self.client is None or not hasattr(self.client, "find_order"):
+            logger.error("[%s] 客户端不支持查订单，无法核实订单 %s，拒绝发货",
+                         self.name, order_id)
+            return False
         order = await self._find_order_cached(order_id)
+        if not order:
+            # 订单列表偶尔延迟；先重试一次，避免把「刚付款、列表还没刷新」
+            # 误判成伪造请求。重试仍查不到才拒绝。
+            logger.warning("[%s] 订单 %s 查不到，%s 秒后重试一次",
+                           self.name, order_id, PROVISION_RETRY_DELAY)
+            await asyncio.sleep(PROVISION_RETRY_DELAY)
+            order = await self._find_order_cached(order_id, fresh=True)
         if not order:
             logger.warning("[%s] 订单 %s 查不到，不能只凭聊天文本发货", self.name, order_id)
             return False
@@ -1307,6 +1347,21 @@ class AccountWorker:
                 return False
             invite, amount_cny, days, content = prepared_invite
             card_code = invite.token
+
+        # 发送前先原子认领订单：IM 推送和订单轮询可能同时走到这里，
+        # 只靠进程内 _inflight 不够。认领失败说明已发出或另一条路径正在发，
+        # 本次必须中止，否则同一次付款可能发两张卡。
+        claimed = await self.db.mark_sending(
+            account_id=self.account_id, order_id=msg.order_id, item_id=msg.item_id,
+            buyer_id=msg.sender_id, buyer_name=msg.sender_name, rule_id=rule.get("id"),
+            card_id=decision.card_id, content=content, status="sending",
+            amount_cny=amount_cny, duration_days=days, software_id=software_id,
+            card_code=card_code,
+        )
+        if not claimed:
+            logger.warning("[%s] 订单 %s 已发出或正在由另一条路径发送，本次跳过",
+                           self.name, msg.order_id)
+            return False
 
         # 自动确认必须在发送卡密之前完成。ORDER_STATUS_ERROR 说明订单当前
         # 状态不允许确认发货，此时发卡密等于白送；只有确认成功（或订单已经

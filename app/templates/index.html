@@ -533,6 +533,7 @@ select.in{appearance:none;background-image:linear-gradient(45deg,transparent 50%
               <select class="in" id="orders-status" style="width:128px" onchange="renderOrders()">
                 <option value="">全部状态</option>
                 <option value="delivered">已发货</option>
+                <option value="sending">发送中 / 结果未知</option>
                 <option value="send_failed">发送失败</option>
                 <option value="confirm_failed">确认发货失败（未发卡）</option>
                 <option value="upstream_failed">2018K 建卡失败</option>
@@ -1493,6 +1494,7 @@ function statePill(st) {
 function orderPill(status) {
   var map = {
     delivered: ["ok", "已发货"],
+    sending: ["warn", "发送中 / 结果未知"],
     send_failed: ["err", "发送失败"],
     confirm_failed: ["err", "确认发货失败（未发卡）"],
     upstream_failed: ["warn", "2018K 建卡失败"],
