@@ -1364,7 +1364,11 @@ class XianyuClient:
                 logger.warning("WebSocket 已静默断开（%.0f 秒无入站），主动关闭以触发重连", idle)
                 await ws.close()
                 return
-            await ws.send(json.dumps({"lwp": "/!", "headers": {"mid": generate_mid()}}))
+            try:
+                await ws.send(json.dumps({"lwp": "/!", "headers": {"mid": generate_mid()}}))
+            except websockets.exceptions.ConnectionClosed:
+                # 正常停服/对端关闭时心跳协程不应把异常抛到事件循环
+                return
 
     async def send_text(self, ws: WebSocket, chat_id: str, to_id: str, text: str) -> None:
         """在会话内发送文本消息。"""

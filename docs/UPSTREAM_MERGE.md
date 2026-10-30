@@ -43,9 +43,10 @@
 ## 验证
 
 - 本地全量：`356 passed`（ruff clean）。
-- 远端定向：`16 passed`（backup/runner/client token）。
+- 远端全量：`356 passed`。
 - 远端迁移包实测：`/tmp/xianyu-p1-test.tar.gz`，accounts=1/rules=3/orders=47/messages=321。
 - 生产服务：active，health=200，闲鱼 IM 已连接，2018K 两个实例正常。
+- 正常停服时心跳协程的 `ConnectionClosed` 已吞掉，避免 shutdown 噪声。
 - 数据库备份：`/root/xianyu-db-before-p0-security-20261030-224325.db`
 - Cookie 密钥备份：`/root/xianyu-cookie-key-after-p0-20261030-224426.key`（0600，务必单独保管）
 

@@ -275,7 +275,12 @@ def create_app(db: Database | None = None, manager: WorkerManager | None = None)
 
     def _is_loopback(request: Request) -> bool:
         host = (request.client.host if request.client else "") or ""
-        return host in ("127.0.0.1", "::1", "localhost") or host.startswith("127.")
+        loopback = host in ("127.0.0.1", "::1", "localhost") or host.startswith("127.")
+        if loopback and request.headers.get("x-forwarded-for"):
+            # 反代后面的真实来源不是本机；不能因为 TCP 对端是 127.0.0.1
+            # 就把远程请求当成 localhost。管理 token 仍然需要配置。
+            return False
+        return loopback
 
     def _client_ip(request: Request) -> str:
         return (request.client.host if request.client else "") or "-"
