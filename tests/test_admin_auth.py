@@ -116,6 +116,17 @@ async def test_security_headers_are_set(tmp_path, monkeypatch):
     assert "default-src 'self'" in res.headers["content-security-policy"]
 
 
+async def test_correct_token_is_not_blocked_by_failed_attempts(tmp_path, monkeypatch):
+    """口令失败限流只拦失败尝试；正确口令仍应放行。"""
+    app, _ = make_app(tmp_path, monkeypatch, token="s3cret")
+    for _ in range(31):
+        assert (await call(app, "127.0.0.1", "GET", "/api/orders",
+                           headers={"X-Admin-Token": "wrong"})).status_code in (401, 429)
+    ok = await call(app, "127.0.0.1", "GET", "/api/orders",
+                    headers={"X-Admin-Token": "s3cret"})
+    assert ok.status_code == 200
+
+
 async def test_token_is_enforced_everywhere(tmp_path, monkeypatch):
     app, _ = make_app(tmp_path, monkeypatch, token="s3cret")
     assert (await call(app, "127.0.0.1", "GET", "/api/orders")).status_code == 401

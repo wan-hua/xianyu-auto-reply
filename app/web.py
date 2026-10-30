@@ -285,7 +285,9 @@ def create_app(db: Database | None = None, manager: WorkerManager | None = None)
     def _client_ip(request: Request) -> str:
         return (request.client.host if request.client else "") or "-"
 
-    auth_failures = _RateLimiter(limit=10, window=60.0)
+    # 面板一次刷新会并发 9 个接口；阈值不能低到让一次未带 token 的刷新
+    # 就把自己锁死，同时仍要限制口令爆破。
+    auth_failures = _RateLimiter(limit=30, window=60.0)
     outbound_calls = _RateLimiter(limit=10, window=60.0)
 
     def _throttle_outbound(request: Request, what: str) -> None:
@@ -331,6 +333,11 @@ def create_app(db: Database | None = None, manager: WorkerManager | None = None)
 
         expected = settings.admin_token
         if expected:
+            # 先验证正确口令：限流只针对失败尝试，不能让已经被限流的 IP
+            # 连正确口令也进不来（否则面板只能等 60 秒）。
+            if hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
+                auth_failures.reset(f"auth:{_client_ip(request)}")
+                return
             fail_key = f"auth:{_client_ip(request)}"
             wait = auth_failures.blocked_for(fail_key)
             if wait > 0:
@@ -339,13 +346,9 @@ def create_app(db: Database | None = None, manager: WorkerManager | None = None)
                     detail=f"口令错误次数过多，请 {int(wait) + 1} 秒后再试",
                     headers={"Retry-After": str(int(wait) + 1)},
                 )
-            # compare_digest 不接受含非 ASCII 的 str，统一比 bytes
-            if not hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
-                auth_failures.hit(fail_key)
-                logger.warning("管理口令错误（来源 %s）", _client_ip(request))
-                raise HTTPException(status_code=401, detail="管理口令错误")
-            auth_failures.reset(fail_key)
-            return
+            auth_failures.hit(fail_key)
+            logger.warning("管理口令错误（来源 %s）", _client_ip(request))
+            raise HTTPException(status_code=401, detail="管理口令错误")
 
         if _is_loopback(request):
             return

@@ -218,6 +218,13 @@ select.in{appearance:none;background-image:linear-gradient(45deg,transparent 50%
 
 /* ---------- toast ---------- */
 #toasts{position:fixed;right:18px;bottom:18px;display:flex;flex-direction:column;gap:8px;z-index:120;max-width:380px}
+.auth-gate{position:fixed;inset:0;background:rgba(15,23,42,.46);display:none;align-items:center;justify-content:center;z-index:200}
+.auth-box{width:min(420px,calc(100vw - 32px));background:#fff;border-radius:16px;padding:24px 24px 20px;box-shadow:0 18px 50px rgba(15,23,42,.28)}
+.auth-box h2{margin:0 0 6px;font-size:20px;color:#1b2d48}
+.auth-box p{margin:0 0 14px;color:#66758e;font-size:13px;line-height:1.7}
+.auth-box input{width:100%;box-sizing:border-box;border:1px solid #dbe6f2;border-radius:9px;padding:10px 12px;font-size:14px;outline:none}
+.auth-box input:focus{border-color:#4d7fc9;box-shadow:0 0 0 3px rgba(77,127,201,.12)}
+.auth-box .auth-actions{display:flex;gap:9px;justify-content:flex-end;margin-top:14px}
 .toast{background:#101828;color:#fff;padding:11px 15px;border-radius:10px;font-size:13px;
   box-shadow:0 12px 32px -10px rgba(0,0,0,.55);animation:slide .2s ease-out;word-break:break-word}
 .toast.err{background:var(--err)}
@@ -761,13 +768,45 @@ select.in{appearance:none;background-image:linear-gradient(45deg,transparent 50%
 </div>
 
 <div id="toasts"></div>
+<div id="auth-gate" class="auth-gate">
+  <div class="auth-box">
+    <h2>需要管理口令</h2>
+    <p>请输入 <code>XY_ADMIN_TOKEN</code>。口令只保存在当前标签页的 sessionStorage，不会写进地址栏。</p>
+    <input id="auth-token" type="password" autocomplete="current-password" placeholder="管理口令" onkeydown="if(event.key==='Enter')saveAuthToken()" />
+    <div class="auth-actions">
+      <button class="btn primary" onclick="saveAuthToken()">进入后台</button>
+    </div>
+  </div>
+</div>
 <script>
 function readToken() {
   var fromHash = new URLSearchParams(location.hash.replace(/^#/, "")).get("token");
   var fromQuery = new URLSearchParams(location.search).get("token");
-  return fromHash || fromQuery || "";
+  var saved = "";
+  try { saved = sessionStorage.getItem("xy_admin_token") || ""; } catch (e) {}
+  return fromHash || fromQuery || saved;
 }
 var TOKEN = readToken();
+try { if (TOKEN) sessionStorage.setItem("xy_admin_token", TOKEN); } catch (e) {}
+var AUTH_FAILED = false;
+function showAuthGate() {
+  var gate = document.getElementById("auth-gate");
+  if (gate) { gate.style.display = "flex"; var input = document.getElementById("auth-token"); if (input) setTimeout(function(){ input.focus(); }, 30); }
+}
+function hideAuthGate() {
+  var gate = document.getElementById("auth-gate");
+  if (gate) gate.style.display = "none";
+}
+function saveAuthToken() {
+  var input = document.getElementById("auth-token");
+  var value = (input && input.value || "").trim();
+  if (!value) return;
+  TOKEN = value;
+  try { sessionStorage.setItem("xy_admin_token", TOKEN); } catch (e) {}
+  AUTH_FAILED = false;
+  hideAuthGate();
+  refresh(true);
+}
 (function stripTokenFromUrl() {
   try {
     var hash = location.hash || "";
@@ -808,7 +847,11 @@ async function api(path, opts) {
   var options = Object.assign({}, opts || {});
   options.headers = headers(options.headers);
   var res = await fetch(path, options);
-  if (!res.ok) throw new Error(await explainError(res));
+  if (!res.ok) {
+    var err = new Error(await explainError(res));
+    err.status = res.status;
+    throw err;
+  }
   return res.status === 204 ? null : res.json();
 }
 async function explainError(res) {
@@ -2076,6 +2119,8 @@ function renderAll() {
 var REFRESHING = false;
 async function refresh(manual) {
   if (REFRESHING) return;
+  if (AUTH_FAILED && !manual) return;
+  if (manual) AUTH_FAILED = false;
   REFRESHING = true;
   try {
     var r = await Promise.all([
@@ -2091,7 +2136,15 @@ async function refresh(manual) {
     document.getElementById("sync").textContent = "更新于 " + pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
     if (manual) toast("已刷新");
   } catch (e) {
-    document.getElementById("sync").textContent = "刷新失败";
+    if (e.status === 401 || e.status === 403) {
+      AUTH_FAILED = true;
+      document.getElementById("sync").textContent = "需要管理口令";
+      showAuthGate();
+    } else if (e.status === 429) {
+      document.getElementById("sync").textContent = "请求过多，请稍后重试";
+    } else {
+      document.getElementById("sync").textContent = "刷新失败";
+    }
     if (manual) toast(e.message, true);
   } finally {
     REFRESHING = false;
@@ -2105,7 +2158,13 @@ document.addEventListener("keydown", function (e) {
 });
 
 applyView();
-refresh();
+if (!TOKEN) {
+  AUTH_FAILED = true;
+  document.getElementById("sync").textContent = "需要管理口令";
+  showAuthGate();
+} else {
+  refresh();
+}
 setInterval(function () { refresh(); }, 5000);
 </script>
 </body>
