@@ -193,6 +193,16 @@ def _h5_headers() -> dict[str, str]:
     }
 
 
+def _order_quantity(order: dict[str, Any]) -> int:
+    """从订单里取购买件数（priceVO.buyNum）；缺失/脏数据按 1 件。"""
+    price = order.get("priceVO") if isinstance(order.get("priceVO"), dict) else {}
+    try:
+        quantity = int(float(price.get("buyNum") or 1))
+    except (TypeError, ValueError):
+        quantity = 1
+    return max(1, quantity)
+
+
 def _pick_order(response: dict[str, Any], order_id: str) -> dict[str, Any] | None:
     """在订单列表响应里找到指定订单，找不到返回 None。"""
     module = ((response.get("data") or {}).get("module")) or {}
@@ -1160,6 +1170,7 @@ class XianyuClient:
                 # 只认 buyerInfoVO 里的昵称，别把卖家名/商品标题当买家名
                 "buyer_name": buyer_nick_from_session(buyer),
                 "amount": price.get("totalPrice"),
+                "quantity": _order_quantity(item),
                 "raw": item,
             })
         return pending

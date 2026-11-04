@@ -181,6 +181,10 @@ class Settings:
     message_retention_days: int = field(
         default_factory=lambda: _int("XY_MESSAGE_RETENTION_DAYS", 30)
     )
+    #: 单笔订单最多自动发多少件；防止脏 buyNum/恶意订单一次建出大量卡
+    max_order_quantity: int = field(
+        default_factory=lambda: max(1, min(200, _int("XY_MAX_ORDER_QUANTITY", 50)))
+    )
 
     # 发货行为
     delivery_cooldown: int = field(default_factory=lambda: _int("XY_DELIVERY_COOLDOWN", 600))

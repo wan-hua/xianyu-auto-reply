@@ -549,7 +549,7 @@ select.in{appearance:none;background-image:linear-gradient(45deg,transparent 50%
             </div>
           </div>
           <div class="card-b tight tw"><table>
-            <thead><tr><th>时间</th><th>订单号</th><th>买家</th><th>金额</th><th>天数</th><th>卡密ID</th><th>状态</th><th>详情</th></tr></thead>
+            <thead><tr><th>时间</th><th>订单号</th><th>买家</th><th>金额</th><th>数量</th><th>天数</th><th>卡密ID</th><th>状态</th><th>详情</th></tr></thead>
             <tbody id="orders"></tbody>
           </table></div>
         </div>
@@ -1746,11 +1746,12 @@ function renderOrders() {
       "<td><code>" + esc(o.order_id || "—") + "</code></td>" +
       "<td>" + esc(o.buyer_name || o.buyer_id || "—") + "</td>" +
       "<td class='num'>" + yuan(o.amount_cny) + "</td>" +
+      "<td class='num'>" + (o.quantity == null ? 1 : o.quantity) + "</td>" +
       "<td class='num'>" + (o.duration_days == null ? "—" : (o.duration_days === 0 ? "永久" : o.duration_days + " 天")) + "</td>" +
       "<td class='muted tiny' style='max-width:260px'>" + card + "</td>" +
       "<td>" + orderPill(o.status) + "</td>" +
       "<td class='muted tiny' style='max-width:280px'>" + esc(detail || "—") + "</td></tr>";
-  }).join("") : emptyRow(8, q || st ? "没有匹配的记录" : "还没有发货记录", "📦");
+  }).join("") : emptyRow(9, q || st ? "没有匹配的记录" : "还没有发货记录", "📦");
 }
 
 function renderCards() {

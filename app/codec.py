@@ -445,6 +445,8 @@ class IncomingMessage:
     raw: dict[str, Any] = field(default_factory=dict)
     #: 订单轮询造出来时附带的实付金额（元）。有它就免掉一次订单详情查询。
     amount_cny_hint: float | None = None
+    #: 这一单买了几件；发货时必须按件数建多张卡，默认 1。
+    quantity: int = 1
     #: 服务端消息 id。推送和「拉会话列表」两条路会用同一个 id，
     #: 拿它去做跨路径去重，否则同一条消息会被处理两遍。
     message_id: str = ""

@@ -79,6 +79,7 @@ CREATE TABLE IF NOT EXISTS orders (
     card_id INTEGER,
     content TEXT,
     amount_cny REAL,
+    quantity INTEGER NOT NULL DEFAULT 1,
     quota_usd REAL,
     api_key_id TEXT,
     card_code TEXT,
@@ -168,6 +169,7 @@ MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("rules", "days_per_cny", "REAL NOT NULL DEFAULT 1"),
     ("rules", "price_tiers", "TEXT NOT NULL DEFAULT '[]'"),
     ("orders", "amount_cny", "REAL"),
+    ("orders", "quantity", "INTEGER NOT NULL DEFAULT 1"),
     ("orders", "quota_usd", "REAL"),
     ("orders", "api_key_id", "TEXT"),
     ("orders", "card_code", "TEXT"),
@@ -602,7 +604,7 @@ class Database:
     #: 但拼 SQL 的地方显式收口一下，免得哪天有人把外部字符串递进来。
     _ORDER_COLUMNS = frozenset({
         "account_id", "order_id", "item_id", "buyer_id", "buyer_name", "rule_id",
-        "card_id", "content", "amount_cny", "quota_usd", "duration_days", "software_id",
+        "card_id", "content", "amount_cny", "quantity", "quota_usd", "duration_days", "software_id",
         "api_key_id", "card_code", "status", "detail", "created_at",
     })
     _MESSAGE_COLUMNS = frozenset({

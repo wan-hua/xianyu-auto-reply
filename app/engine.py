@@ -8,10 +8,11 @@ from __future__ import annotations
 import json
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .codec import IncomingMessage, is_ignored, is_paid_trigger
+from .config import settings
 from .db import Database
 
 logger = logging.getLogger(__name__)
@@ -29,10 +30,14 @@ class Decision:
     rule: dict[str, Any] | None = None
     content: str = ""
     card_id: int | None = None
+    #: 一次下单买多件时，卡密池锁定的全部卡；card_id 保留第一张兼容旧逻辑
+    card_ids: list[int] = field(default_factory=list)
     card_code: str | None = None
     amount_cny: float | None = None
     #: 2018K 卡密天数（旧的 quota_usd 已随 new-api 一起移除）
     days: int | None = None
+    #: 订单购买件数；2018K/MiniDaily/卡密池都按它准备多份
+    quantity: int = 1
     auto_confirm: bool = False
 
     @property
@@ -189,6 +194,8 @@ class DeliveryEngine:
         """
         if not msg.sender_id:
             return Decision("skip", "缺少买家 ID")
+        if max(1, int(msg.quantity or 1)) > settings.max_order_quantity:
+            return Decision("skip", f"订单数量超过上限 {settings.max_order_quantity} 件")
 
         if msg.order_id and await self.db.delivered_order_exists(account_id, msg.order_id):
             return Decision("skip", "订单 " + str(msg.order_id) + " 已发过货")
@@ -203,10 +210,12 @@ class DeliveryEngine:
 
         if rule["mode"] == "upstream":
             return Decision("provision", reason="订单触发，命中上游规则 " + str(rule["name"]), rule=rule,
+                            quantity=max(1, int(msg.quantity or 1)),
                             auto_confirm=bool(rule["auto_confirm"]))
         if rule["mode"] == "minidaily":
             return Decision("invite", reason="订单触发，命中 MiniDaily 二维码规则 " + str(rule["name"]),
-                            rule=rule, auto_confirm=bool(rule["auto_confirm"]))
+                            rule=rule, quantity=max(1, int(msg.quantity or 1)),
+                            auto_confirm=bool(rule["auto_confirm"]))
 
         return await self._materialize(rule, msg)
 
@@ -214,6 +223,8 @@ class DeliveryEngine:
         """核心判断：要不要给这条消息发货。"""
         if not msg.sender_id:
             return Decision("skip", "缺少买家 ID")
+        if max(1, int(msg.quantity or 1)) > settings.max_order_quantity:
+            return Decision("skip", f"订单数量超过上限 {settings.max_order_quantity} 件")
         if is_ignored(msg.content) and not is_paid_trigger(msg.content):
             return Decision("skip", "系统提示消息")
 
@@ -248,34 +259,41 @@ class DeliveryEngine:
         if rule["mode"] == "upstream":
             # 上游模式要查订单金额，网络动作交给 runner，这里只判定「可以走了」
             return Decision("provision", reason="命中上游规则 " + str(rule["name"]), rule=rule,
+                            quantity=max(1, int(msg.quantity or 1)),
                             auto_confirm=bool(rule["auto_confirm"]))
         if rule["mode"] == "minidaily":
             return Decision("invite", reason="命中 MiniDaily 二维码规则 " + str(rule["name"]), rule=rule,
+                            quantity=max(1, int(msg.quantity or 1)),
                             auto_confirm=bool(rule["auto_confirm"]))
 
         return await self._materialize(rule, msg)
 
     async def _materialize(self, rule: dict[str, Any], msg: IncomingMessage) -> Decision:
         """按规则出内容（卡密池 / 固定文案），不含上游建 Key。"""
-        card_id: int | None = None
-        card_text = ""
+        quantity = max(1, int(msg.quantity or 1))
+        card_ids: list[int] = []
+        card_texts: list[str] = []
         if rule["mode"] == "card":
             item_for_pool = msg.item_id or rule["item_id"]
-            allocation = await self.db.take_card(item_for_pool or "*", msg.order_id, msg.sender_id)
-            if allocation.content is None:
-                return Decision("skip", "卡密库存不足", rule=rule)
-            card_id = allocation.card_id
-            card_text = allocation.content
+            for _ in range(quantity):
+                allocation = await self.db.take_card(item_for_pool or "*", msg.order_id, msg.sender_id)
+                if allocation.content is None:
+                    for card_id in card_ids:
+                        await self.db.release_card(card_id)
+                    return Decision("skip", f"卡密库存不足（需要 {quantity} 张）", rule=rule)
+                if allocation.card_id is not None:
+                    card_ids.append(allocation.card_id)
+                card_texts.append(allocation.content)
 
         content = render(
             rule["content"],
             buyer_name=msg.sender_name,
             item_id=msg.item_id,
             order_id=msg.order_id,
-            card=card_text,
+            card="\n".join(card_texts),
         )
         if not content.strip():
-            if card_id is not None:
+            for card_id in card_ids:
                 await self.db.release_card(card_id)
             return Decision("skip", "发货内容为空", rule=rule)
         return Decision(
@@ -283,6 +301,8 @@ class DeliveryEngine:
             reason="命中规则 " + str(rule["name"]),
             rule=rule,
             content=content,
-            card_id=card_id,
+            card_id=card_ids[0] if card_ids else None,
+            card_ids=card_ids,
+            quantity=quantity,
             auto_confirm=bool(rule["auto_confirm"]),
         )

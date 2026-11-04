@@ -84,6 +84,23 @@ async def test_decide_delivers_card(db):
     assert "CARD-0002" in again.content
 
 
+async def test_decide_takes_multiple_cards_for_quantity(db):
+    await db.save_rule({
+        "name": "月卡", "item_id": "*", "enabled": True, "mode": "card",
+        "content": "卡密：{card}", "auto_confirm": False, "priority": 0, "remark": "",
+    })
+    await db.add_cards(["CARD-A", "CARD-B", "CARD-C"], "*")
+    engine = DeliveryEngine(db)
+    decision = await engine.decide(1, make_message(quantity=2))
+    assert decision.should_deliver
+    assert len(decision.card_ids) == 2
+    assert "CARD-A" in decision.content and "CARD-B" in decision.content
+    cards = {c["content"]: c for c in await db.list_cards()}
+    assert cards["CARD-A"]["status"] == "sold"
+    assert cards["CARD-B"]["status"] == "sold"
+    assert cards["CARD-C"]["status"] == "available"
+
+
 async def test_decide_skips_when_card_stock_empty(db):
     await db.save_rule({
         "name": "月卡", "item_id": "*", "enabled": True, "mode": "card",

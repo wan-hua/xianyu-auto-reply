@@ -105,6 +105,11 @@ UPSTREAM_RULE = {
 ORDER = {"commonData": {"orderId": "2503688126356636370", "orderStatus": "待发货"},
          "priceVO": {"actualPayFee": "10.00"}}
 
+ORDER_QTY2 = {
+    "commonData": {"orderId": "2503688126356636370", "orderStatus": "待发货"},
+    "priceVO": {"actualPayFee": "20.00", "auctionPrice": "10.00", "buyNum": "2"},
+}
+
 #: 订单状态可核实，但平台没返回价格：用于测试固定天数 / 金额缺失分支
 NO_PRICE_ORDER = {"commonData": {"orderId": "2503688126356636370", "orderStatus": "待发货"}}
 
@@ -306,6 +311,27 @@ async def test_minidaily_invite_delivery(db, monkeypatch):
     assert "MiniDaily 二维码" in orders[0]["detail"]
 
 
+async def test_minidaily_creates_one_invite_per_quantity(db, monkeypatch):
+    fake = FakeMiniDailyClient()
+    monkeypatch.setattr("app.runner.MiniDailyClient", lambda: fake)
+    await db.save_rule({
+        **UPSTREAM_RULE,
+        "mode": "minidaily",
+        "duration_mode": "fixed",
+        "fixed_days": 7,
+        "content": "链接：{qr_url}",
+    })
+    worker, _ = await build(db, FakeProvisioner(), order=ORDER_QTY2)
+
+    await worker._on_frame(paid_frame())
+
+    assert len(fake.calls) == 2
+    assert all(days == 7 for days, _note in fake.calls)
+    assert worker.client.sent[0][2].count("INVITE-TOKEN") == 2
+    orders = await db.list_orders()
+    assert orders[0]["quantity"] == 2
+
+
 async def test_minidaily_invite_uses_tier_days(db, monkeypatch):
     fake = FakeMiniDailyClient()
     monkeypatch.setattr("app.runner.MiniDailyClient", lambda: fake)
@@ -346,6 +372,24 @@ async def test_upstream_retries_order_lookup_once(db, monkeypatch):
     assert provisioner.calls and len(provisioner.calls) == 1
     orders = await db.list_orders()
     assert orders[0]["status"] == "delivered"
+
+
+async def test_upstream_creates_one_card_per_quantity(db, monkeypatch):
+    """buyNum=2 时必须建两张卡，且每张按单件金额算天数。"""
+    monkeypatch.setattr("app.runner.PROVISION_RETRY_DELAY", 0)
+    await db.save_rule(dict(UPSTREAM_RULE))
+    provisioner = FakeProvisioner()
+    worker, _ = await build(db, provisioner, order=ORDER_QTY2)
+
+    await worker._on_frame(paid_frame())
+
+    assert len(provisioner.calls) == 2
+    assert [days for days, _label in provisioner.calls] == [10, 10]
+    assert len(worker.client.sent) == 1
+    assert worker.client.sent[0][2].count("CARD-ABCD-EFGH") == 2
+    orders = await db.list_orders()
+    assert orders[0]["status"] == "delivered"
+    assert orders[0]["quantity"] == 2
 
 
 async def test_upstream_retries_transient_card_failure(db, monkeypatch):

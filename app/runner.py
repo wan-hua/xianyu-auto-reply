@@ -54,6 +54,17 @@ SEEN_RETRY_LIMIT = 3
 PROVISION_RETRY_DELAY = 10.0
 
 
+def _quantity_from_order(order: dict[str, Any] | None) -> int:
+    """从订单详情里取购买件数（priceVO.buyNum），缺失按 1。"""
+    if not isinstance(order, dict):
+        return 1
+    price = order.get("priceVO") if isinstance(order.get("priceVO"), dict) else {}
+    try:
+        return max(1, int(float(price.get("buyNum") or 1)))
+    except (TypeError, ValueError):
+        return 1
+
+
 def _preview(text: str, limit: int = 120) -> str:
     """日志里只放前一小段，长话术文案打全会把日志刷爆。"""
     one_line = " ".join(str(text or "").split())
@@ -524,7 +535,9 @@ class AccountWorker:
         # 所有付款触发都必须先去闲鱼核实订单，系统卡片也不例外：
         # 卡片形态只能证明消息像交易卡片，不能证明订单属于当前买家。
         if msg.order_id and is_paid_trigger(msg.content):
-            msg.order_verified = await self._verify_order_pending(msg.order_id, msg.sender_id)
+            msg.order_verified = await self._verify_order_pending(
+                msg.order_id, msg.sender_id, msg=msg
+            )
 
         # 配置成固定文案 / 卡密池的规则在 decide 里就把文案渲染好了，
         # 名字必须在那之前是准的 —— 否则「你好 买家」会直接发给对方。
@@ -969,6 +982,7 @@ class AccountWorker:
             created_at=int(data.get("created_at") or 0),
             raw=data.get("raw") or {},
             message_id=str(data.get("message_id") or ""),
+            quantity=int(data.get("quantity") or 1),
             is_system_card=custom_type not in (0, 1, 2),
         )
 
@@ -1138,6 +1152,7 @@ class AccountWorker:
             created_at=0,
             raw=order.get("raw") or {},
             amount_cny_hint=order.get("amount_cny_hint"),
+            quantity=int(order.get("quantity") or 1),
         )
 
         decision = await self.engine.decide_order(self.account_id, msg)
@@ -1204,7 +1219,9 @@ class AccountWorker:
     #: 闲鱼订单列表里「可以发货」的状态。别的（待付款/已发货/交易关闭/退款中…）一律不发。
     SHIPPABLE_ORDER_STATUS = frozenset({"待发货", "等待卖家发货"})
 
-    async def _verify_order_pending(self, order_id: str, buyer_id: str) -> bool:
+    async def _verify_order_pending(
+        self, order_id: str, buyer_id: str, *, msg: IncomingMessage | None = None
+    ) -> bool:
         """去闲鱼查这个订单，确认「真的付款了、确实等我发货、而且是这个买家」。
 
         为什么必须查：发货的触发条件以前是「消息正文里有没有『我已付款』」。
@@ -1248,7 +1265,11 @@ class AccountWorker:
             logger.warning("[%s] 订单 %s 有买家 ID 但消息里没有，跳过", self.name, order_id)
             return False
 
-        logger.info("[%s] 订单 %s 已核实（%s），允许发货", self.name, order_id, status)
+        quantity = _quantity_from_order(order)
+        if msg is not None:
+            msg.quantity = quantity
+        logger.info("[%s] 订单 %s 已核实（%s，%s 件），允许发货",
+                    self.name, order_id, status, quantity)
         return True
 
     async def _item_id_from_order(self, order_id: str) -> str | None:
@@ -1308,12 +1329,15 @@ class AccountWorker:
         return sent
 
     async def _release_leased_card(self, decision: Any) -> None:
-        """把决策阶段锁住的卡密放回库存（没锁卡就是空操作）。"""
+        """把决策阶段锁住的卡密全部放回库存（没锁卡就是空操作）。"""
+        card_ids = list(getattr(decision, "card_ids", []) or [])
         card_id = getattr(decision, "card_id", None)
-        if card_id is None:
-            return
-        await self.db.release_card(card_id)
-        logger.warning("[%s] 卡密 %s 未发出，已退回库存", self.name, card_id)
+        if card_id is not None and card_id not in card_ids:
+            card_ids.append(card_id)
+        for cid in card_ids:
+            await self.db.release_card(cid)
+        if card_ids:
+            logger.warning("[%s] 卡密 %s 未发出，已退回库存", self.name, card_ids)
 
     async def _deliver_once_inner(self, msg: IncomingMessage, decision: Any) -> bool:
         """真正的发货动作：上游模式先建卡密，再发消息 + 可选确认发货。
@@ -1333,9 +1357,10 @@ class AccountWorker:
         amount_cny = decision.amount_cny
         days = decision.days
         content = decision.content
+        quantity = max(1, int(getattr(decision, "quantity", 1) or 1))
         software_id = str(rule.get("software_id") or "")
-        provisioned: Provisioned | None = None
-        invite: MiniDailyInvite | None = None
+        provisioned: list[Provisioned] = []
+        invites: list[MiniDailyInvite] = []
 
         # DRY-RUN 必须在最前面拦住：上游/二维码都会产生真实外部资源，不能试跑
         if settings.dry_run:
@@ -1355,28 +1380,45 @@ class AccountWorker:
             if prepared is None:
                 return False
             provisioned, amount_cny, days, content = prepared
-            card_code = provisioned.card_code
-            software_id = provisioned.software_id
+            quantity = len(provisioned) or quantity
+            card_code = "\n".join(item.card_code for item in provisioned)
+            software_id = provisioned[0].software_id if provisioned else software_id
         elif decision.needs_invite:
             prepared_invite = await self._prepare_invite(msg, rule)
             if prepared_invite is None:
                 return False
-            invite, amount_cny, days, content = prepared_invite
-            card_code = invite.token
+            invites, amount_cny, days, content = prepared_invite
+            quantity = len(invites) or quantity
+            card_code = "\n".join(item.token for item in invites)
 
         # 发送前先原子认领订单：IM 推送和订单轮询可能同时走到这里，
         # 只靠进程内 _inflight 不够。认领失败说明已发出或另一条路径正在发，
         # 本次必须中止，否则同一次付款可能发两张卡。
-        claimed = await self.db.mark_sending(
-            account_id=self.account_id, order_id=msg.order_id, item_id=msg.item_id,
-            buyer_id=msg.sender_id, buyer_name=msg.sender_name, rule_id=rule.get("id"),
-            card_id=decision.card_id, content=content, status="sending",
-            amount_cny=amount_cny, duration_days=days, software_id=software_id,
-            card_code=card_code,
-        )
+        try:
+            claimed = await self.db.mark_sending(
+                account_id=self.account_id, order_id=msg.order_id, item_id=msg.item_id,
+                buyer_id=msg.sender_id, buyer_name=msg.sender_name, rule_id=rule.get("id"),
+                card_id=decision.card_id, content=content, status="sending",
+                amount_cny=amount_cny, duration_days=days, software_id=software_id,
+                card_code=card_code,
+                quantity=quantity,
+            )
+        except BaseException:
+            for item in provisioned:
+                try:
+                    await self.provisioner.revoke(item)
+                except Exception as exc:
+                    logger.warning("[%s] 认领异常后回滚卡密失败：%s", self.name, exc)
+            raise
         if not claimed:
             logger.warning("[%s] 订单 %s 已发出或正在由另一条路径发送，本次跳过",
                            self.name, msg.order_id)
+            # 上游卡是在认领之前建的；认领失败必须把它们删掉，不能静默留在上游。
+            for item in provisioned:
+                try:
+                    await self.provisioner.revoke(item)
+                except Exception as exc:
+                    logger.warning("[%s] 认领失败后回滚卡密失败：%s", self.name, exc)
             return False
 
         # 自动确认必须在发送卡密之前完成。ORDER_STATUS_ERROR 说明订单当前
@@ -1395,19 +1437,19 @@ class AccountWorker:
             logger.info("[%s] 订单 %s %s", self.name, msg.order_id, confirm_note)
             if not ok and not already_delivered:
                 failure_detail = confirm_note
-                if provisioned is not None:
-                    removed, note = await self.provisioner.revoke(provisioned)
+                for item in provisioned:
+                    removed, note = await self.provisioner.revoke(item)
                     failure_detail += "；" + note
                     if removed:
                         failure_detail += "；卡密已删除"
-                if invite is not None:
-                    failure_detail += "；MiniDaily 链接：" + invite.url
+                for item in invites:
+                    failure_detail += "；MiniDaily 链接：" + item.url
                 await self.db.record_order(
                     account_id=self.account_id, order_id=msg.order_id, item_id=msg.item_id,
                     buyer_id=msg.sender_id, buyer_name=msg.sender_name, rule_id=rule.get("id"),
                     card_id=decision.card_id, content=content, status="confirm_failed",
                     detail=failure_detail, amount_cny=amount_cny, duration_days=days,
-                    software_id=software_id, card_code=card_code,
+                    software_id=software_id, card_code=card_code, quantity=quantity,
                 )
                 logger.warning("[%s] 订单 %s 确认发货失败，未发送卡密：%s",
                                self.name, msg.order_id, failure_detail)
@@ -1417,26 +1459,28 @@ class AccountWorker:
         except XianyuError as exc:
             logger.error("[%s] 发货消息发送失败：%s", self.name, exc)
             detail = str(exc)
-            if provisioned is not None:
+            for item in provisioned:
                 # 卡密已经建出来了、消息没发出去：能删就删，不能删就把卡密 ID 留在详情里
-                removed, note = await self.provisioner.revoke(provisioned)
+                removed, note = await self.provisioner.revoke(item)
                 detail += "；" + note
                 if removed:
-                    card_code = provisioned.card_code
-            if invite is not None:
-                detail += "；MiniDaily 链接：" + invite.url
+                    card_code = item.card_code
+            for item in invites:
+                detail += "；MiniDaily 链接：" + item.url
             await self.db.record_order(
                 account_id=self.account_id, order_id=msg.order_id, item_id=msg.item_id,
                 buyer_id=msg.sender_id, buyer_name=msg.sender_name, rule_id=rule.get("id"),
                 card_id=None, content=content, status="send_failed", detail=detail,
                 amount_cny=amount_cny, duration_days=days, software_id=software_id,
-                card_code=card_code,
+                card_code=card_code, quantity=quantity,
             )
             return False
 
         record_detail = confirm_note
-        if invite is not None:
-            record_detail = "MiniDaily 二维码：" + invite.url + "（" + str(days) + " 天，10 分钟内有效）"
+        if invites:
+            record_detail = "MiniDaily 二维码：" + "；".join(item.url for item in invites) + (
+                "（" + str(days) + " 天/张，10 分钟内有效）"
+            )
             if confirm_note:
                 record_detail += "；" + confirm_note
         await self.db.record_order(
@@ -1444,7 +1488,7 @@ class AccountWorker:
             buyer_id=msg.sender_id, buyer_name=msg.sender_name, rule_id=rule.get("id"),
             card_id=decision.card_id, content=content, status="delivered",
             detail=record_detail, amount_cny=amount_cny, duration_days=days,
-            software_id=software_id, card_code=card_code,
+            software_id=software_id, card_code=card_code, quantity=quantity,
         )
         self.engine.mark_delivered(self.account_id, msg.order_id)
         await self.db.log_message(
@@ -1452,13 +1496,13 @@ class AccountWorker:
             sender_name=msg.sender_name, item_id=msg.item_id, order_id=msg.order_id,
             content=content, kind="outgoing",
         )
-        if invite is not None:
-            logger.info("[%s] 已向 %s 发送 MiniDaily 入池二维码（规则：%s，%s 天）",
-                        self.name, msg.sender_name, rule.get("name"), days)
+        if invites:
+            logger.info("[%s] 已向 %s 发送 %s 个 MiniDaily 入池链接（规则：%s，%s 天/张）",
+                        self.name, msg.sender_name, len(invites), rule.get("name"), days)
         else:
-            logger.info("[%s] 已向 %s 发货（规则：%s，%s 元 → %s 天，卡密 %s）",
+            logger.info("[%s] 已向 %s 发货（规则：%s，%s 元 → %s 天/张 × %s 张，卡密 %s）",
                         self.name, msg.sender_name, rule.get("name"), amount_cny,
-                        days, card_code)
+                        days, quantity, card_code)
         return True
 
     async def _resolve_invite_terms(
@@ -1468,6 +1512,7 @@ class AccountWorker:
         duration_mode = str(rule.get("duration_mode") or "fixed")
         fixed_days = int(rule.get("fixed_days") or 0)
         days_per_cny = float(rule.get("days_per_cny") or 1)
+        quantity = max(1, int(msg.quantity or 1))
         amount_cny: float | None = msg.amount_cny_hint
 
         if amount_cny is None and duration_mode != "fixed":
@@ -1496,6 +1541,15 @@ class AccountWorker:
                 msg, rule, "订单金额超上限", amount_cny=amount_cny, status="invite_failed"
             )
             return None
+        if quantity > settings.max_order_quantity:
+            await self._record_failure(
+                msg, rule, f"订单数量 {quantity} 超过上限 {settings.max_order_quantity}",
+                amount_cny=amount_cny, status="invite_failed",
+            )
+            return None
+
+        # 按件数购买时，规格/按金额换算都用单件实付，避免总额翻倍
+        unit_amount = (amount_cny / quantity) if amount_cny is not None else None
 
         if duration_mode == "tiers":
             tiers = parse_price_tiers(rule.get("price_tiers"))
@@ -1505,10 +1559,10 @@ class AccountWorker:
                     status="invite_failed",
                 )
                 return None
-            tier = pick_price_tier(tiers, amount_cny or 0.0)
+            tier = pick_price_tier(tiers, unit_amount or 0.0)
             if tier is None:
                 await self._record_failure(
-                    msg, rule, "没有匹配的规格档位（订单 ¥" + str(amount_cny) + "）",
+                    msg, rule, "没有匹配的规格档位（单件 ¥" + str(unit_amount) + "）",
                     amount_cny=amount_cny, status="invite_failed",
                 )
                 return None
@@ -1522,7 +1576,7 @@ class AccountWorker:
                 )
                 return None
         else:
-            days = days_from_amount(amount_cny or 0.0, days_per_cny)
+            days = days_from_amount(unit_amount or 0.0, days_per_cny)
             if days <= 0:
                 await self._record_failure(
                     msg, rule, "二维码换算出 0 天", amount_cny=amount_cny,
@@ -1533,30 +1587,35 @@ class AccountWorker:
 
     async def _prepare_invite(
         self, msg: IncomingMessage, rule: dict[str, Any]
-    ) -> tuple[MiniDailyInvite, float | None, int, str] | None:
-        """生成一次 MiniDailyReward 扫码入池邀请，并渲染买家要收到的文案。"""
+    ) -> tuple[list[MiniDailyInvite], float | None, int, str] | None:
+        """按购买件数生成 MiniDailyReward 邀请，并渲染买家要收到的文案。"""
         terms = await self._resolve_invite_terms(msg, rule)
         if terms is None:
             return None
         amount_cny, days = terms
+        quantity = max(1, int(msg.quantity or 1))
         label = build_card_label(msg.sender_name or "买家", msg.order_id)
+        invites: list[MiniDailyInvite] = []
         try:
-            invite = await MiniDailyClient().create_invite(days, note=label)
+            for _index in range(quantity):
+                invites.append(await MiniDailyClient().create_invite(days, note=label))
         except MiniDailyError as exc:
-            logger.error("[%s] MiniDaily 二维码生成失败：%s", self.name, exc)
+            logger.error("[%s] MiniDaily 二维码生成失败（已建 %s/%s 个）：%s",
+                         self.name, len(invites), quantity, exc)
             await self._record_failure(
                 msg, rule, "MiniDaily 二维码生成失败：" + str(exc),
                 duration_days=days, status="invite_failed",
             )
             return None
 
+        urls = "\n".join(item.url for item in invites)
         content = render(
             rule["content"],
             buyer_name=msg.sender_name,
             item_id=msg.item_id,
             order_id=msg.order_id,
-            card=invite.url,
-            qr_url=invite.url,
+            card=urls,
+            qr_url=urls,
             days=days,
         )
         if not content.strip():
@@ -1567,9 +1626,9 @@ class AccountWorker:
             )
             content = render(
                 content, buyer_name=msg.sender_name, order_id=msg.order_id,
-                qr_url=invite.url, days=days,
+                qr_url=urls, days=days,
             )
-        return invite, amount_cny, days, content
+        return invites, amount_cny, days, content
 
     async def _provision_card_with_retry(
         self, software_id: str, days: int, label: str, *, username: str
@@ -1598,8 +1657,8 @@ class AccountWorker:
 
     async def _provision(
         self, msg: IncomingMessage, rule: dict[str, Any]
-    ) -> tuple[Provisioned, float | None, int, str] | None:
-        """2018K 模式的实际动作，返回 (卡密, 金额, 天数, 发货文案)；失败返回 None。"""
+    ) -> tuple[list[Provisioned], float | None, int, str] | None:
+        """2018K 模式的实际动作，返回 (卡密列表, 金额, 天数, 发货文案)。"""
         if self.provisioner is None:
             logger.error("[%s] 规则是 2018K 模式，但没有配置 XY_2018K_OPENID / 实例", self.name)
             await self._record_failure(msg, rule, "2018K 未配置")
@@ -1619,6 +1678,7 @@ class AccountWorker:
         duration_mode = str(rule.get("duration_mode") or "fixed")
         fixed_days = int(rule.get("fixed_days") or 0)
         days_per_cny = float(rule.get("days_per_cny") or 1)
+        quantity = max(1, int(msg.quantity or 1))
 
         # 订单轮询那条路已经带了实付金额，直接用，省掉一次订单详情往返
         amount_cny: float | None = msg.amount_cny_hint
@@ -1632,6 +1692,9 @@ class AccountWorker:
                 await asyncio.sleep(PROVISION_RETRY_DELAY)
                 order = await self._find_order_cached(msg.order_id, fresh=True)
             await self._name_from_order(msg, order)
+            if order is not None:
+                quantity = max(quantity, _quantity_from_order(order))
+                msg.quantity = quantity
             if order is None:
                 if duration_mode == "fixed":
                     logger.warning(
@@ -1662,6 +1725,19 @@ class AccountWorker:
             await self._record_failure(msg, rule, "订单金额超上限", amount_cny=amount_cny)
             return None
 
+        if quantity > max(1, int(settings.max_order_quantity)):
+            logger.error("[%s] 订单 %s 购买 %s 件，超过上限 %s 件",
+                         self.name, msg.order_id, quantity, settings.max_order_quantity)
+            await self._record_failure(
+                msg, rule, f"订单数量 {quantity} 超过上限 {settings.max_order_quantity}",
+                amount_cny=amount_cny, software_id=software_id,
+            )
+            return None
+
+        # 按金额换算/规格匹配时，用「单件实付」而不是订单总额：
+        # 买 2 件时总额是 2 倍，拿总额算会让每张卡都翻倍。
+        unit_amount = (amount_cny / quantity) if amount_cny is not None else None
+
         if duration_mode == "tiers":
             tiers = parse_price_tiers(rule.get("price_tiers"))
             if not tiers:
@@ -1669,10 +1745,10 @@ class AccountWorker:
                              self.name, rule.get("name"))
                 await self._record_failure(msg, rule, "规则没有配置规格档位", amount_cny=amount_cny)
                 return None
-            tier = pick_price_tier(tiers, amount_cny or 0.0)
+            tier = pick_price_tier(tiers, unit_amount or 0.0)
             if tier is None:
-                logger.error("[%s] 订单 %s 金额 %s 元没有匹配的规格档位",
-                             self.name, msg.order_id, amount_cny)
+                logger.error("[%s] 订单 %s 单件金额 %s 元没有匹配的规格档位",
+                             self.name, msg.order_id, unit_amount)
                 await self._record_failure(
                     msg, rule, "没有匹配的规格档位（订单 ¥" + str(amount_cny) + "）",
                     amount_cny=amount_cny, software_id=software_id,
@@ -1688,20 +1764,28 @@ class AccountWorker:
                 await self._record_failure(msg, rule, "固定天数为负数", amount_cny=amount_cny)
                 return None
         else:
-            days = days_from_amount(amount_cny or 0.0, days_per_cny)
+            days = days_from_amount(unit_amount or 0.0, days_per_cny)
             if days <= 0:
-                logger.error("[%s] 订单 %s 换算天数为 0（金额 %s，每元 %s 天）",
-                             self.name, msg.order_id, amount_cny, days_per_cny)
+                logger.error("[%s] 订单 %s 换算天数为 0（单件金额 %s，每元 %s 天）",
+                             self.name, msg.order_id, unit_amount, days_per_cny)
                 await self._record_failure(msg, rule, "换算天数为 0", amount_cny=amount_cny)
                 return None
 
         label = build_card_label(msg.sender_name or "买家", msg.order_id)
+        provisioned: list[Provisioned] = []
         try:
-            provisioned = await self._provision_card_with_retry(
-                software_id, days, label, username=msg.sender_name or "买家"
-            )
+            for _index in range(quantity):
+                provisioned.append(await self._provision_card_with_retry(
+                    software_id, days, label, username=msg.sender_name or "买家"
+                ))
         except UpstreamError as exc:
-            logger.error("[%s] 2018K 建卡密失败：%s", self.name, exc)
+            logger.error("[%s] 2018K 建卡密失败（已建 %s/%s 张）：%s",
+                         self.name, len(provisioned), quantity, exc)
+            for item in provisioned:
+                try:
+                    await self.provisioner.revoke(item)
+                except Exception as revoke_exc:  # 删卡失败只记日志，详情里仍有卡密
+                    logger.warning("[%s] 回滚已建卡密失败：%s", self.name, revoke_exc)
             await self._record_failure(
                 msg, rule, "2018K 建卡密失败：" + str(exc),
                 amount_cny=amount_cny, duration_days=days, software_id=software_id,
@@ -1713,7 +1797,7 @@ class AccountWorker:
             buyer_name=msg.sender_name,
             item_id=msg.item_id,
             order_id=msg.order_id,
-            card=provisioned.card_code,
+            card="\n".join(item.card_code for item in provisioned),
             amount_cny=amount_cny,
             days=days,
         )
@@ -1733,6 +1817,7 @@ class AccountWorker:
             account_id=self.account_id, order_id=msg.order_id, item_id=msg.item_id,
             buyer_id=msg.sender_id, buyer_name=msg.sender_name, rule_id=None,
             card_id=None, content="", status="blocked", detail=reason,
+            quantity=max(1, int(msg.quantity or 1)),
         )
 
     async def _record_failure(
@@ -1757,6 +1842,7 @@ class AccountWorker:
             buyer_id=msg.sender_id, buyer_name=msg.sender_name, rule_id=rule.get("id"),
             card_id=None, content="", status=status, detail=reason,
             amount_cny=amount_cny, duration_days=duration_days, software_id=software_id,
+            quantity=max(1, int(msg.quantity or 1)),
         )
 
 class WorkerManager:
