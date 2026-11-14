@@ -109,13 +109,15 @@ class K2018ConfigIn(BaseModel):
 
 
 class PriceTierIn(BaseModel):
-    """多规格商品的一档：规格名 + 价格 + 卡密天数。"""
+    """多规格商品的一档：规格名 + 价格 + 卡密天数 / 账号数。"""
 
     sku_id: str = Field(default="", max_length=64)
     label: str = Field(default="", max_length=64)
     price: float = Field(ge=0, le=1_000_000)
     #: 0 = 永久卡（2018K 约定 day/hour/minute 全为 0）
     days: int = Field(ge=0, le=36500)
+    #: 账号池模式：这一档每件发多少个账号；0 = 未配置，回退按订单件数
+    accounts: int = Field(default=0, ge=0, le=10_000)
 
 
 class RuleIn(BaseModel):
@@ -133,7 +135,7 @@ class RuleIn(BaseModel):
     duration_mode: str = Field(default="fixed", pattern="^(fixed|per_amount|tiers)$")
     fixed_days: int = Field(default=1, ge=0, le=36500)
     days_per_cny: float = Field(default=1.0, gt=0, le=3650)
-    #: 多规格商品：天卡/周卡/月卡各自的价格与天数
+    #: 多规格商品：天卡/周卡/月卡各自的价格与天数；账号池模式用 accounts 表示每档账号数
     price_tiers: list[PriceTierIn] = Field(default_factory=list)
 
 

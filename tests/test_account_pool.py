@@ -13,10 +13,9 @@ from app.client import XianyuError
 from app.codec import IncomingMessage
 from app.config import settings
 from app.db import Database
-from app.engine import DeliveryEngine
+from app.engine import DeliveryEngine, parse_price_tiers
 from app.runner import AccountWorker
 from app.web import create_app
-
 
 ACCOUNTS = [
     {
@@ -165,6 +164,84 @@ async def test_allocate_is_atomic_and_release_restores_accounts(db: Database):
     assert restored == 2
     assert await db.get_account_link(allocation.token) is None
     assert len(await db.list_account_pool("available")) == 2
+
+
+def test_parse_price_tiers_keeps_account_count():
+    tiers = parse_price_tiers([
+        {"sku_id": "a", "label": "1个", "price": 0.5, "days": 1, "accounts": 1},
+        {"sku_id": "b", "label": "10个", "price": 5.0, "days": 1, "accounts": 10},
+    ])
+    assert [t["accounts"] for t in tiers] == [1, 10]
+    assert all(t["days"] == 1 for t in tiers)
+
+
+async def test_account_delivery_uses_sku_account_count(db: Database):
+    accounts = [
+        {"uin": f"300{i:02d}", "password": f"p{i}", "token": f"t{i}"}
+        for i in range(10)
+    ]
+    added, skipped = await db.add_accounts(accounts, item_id="900052644277")
+    assert (added, skipped) == (10, 0)
+
+    worker, _ = await _worker(db)
+    worker.client.order = {
+        "commonData": {
+            "orderId": "2503688126356636370",
+            "orderStatus": "待发货",
+            "buyerInfoVO": {"userNick": "买家小王"},
+        },
+        "itemVO": {"itemInfoLines": [{"key": "规格", "value": "10个"}]},
+        "priceVO": {"totalPrice": "5.00", "auctionPrice": "5.00", "buyNum": "1"},
+    }
+    rule = dict(ACCOUNT_RULE)
+    rule["price_tiers"] = [
+        {"sku_id": "a", "label": "1个", "price": 0.5, "days": 1, "accounts": 1},
+        {"sku_id": "b", "label": "10个", "price": 5.0, "days": 1, "accounts": 10},
+    ]
+    msg = _message()
+    msg.quantity = 1
+
+    prepared = await worker._prepare_accounts(msg, rule)
+    assert prepared is not None
+    allocation, _amount, days, content = prepared
+    assert len(allocation.accounts) == 10
+    assert msg.quantity == 10
+    assert days == settings.account_link_ttl_days
+    assert "共 10 个账号" in content
+    assert len(await db.list_account_pool("available")) == 0
+
+
+async def test_account_delivery_uses_one_account_for_one_sku(db: Database):
+    added, skipped = await db.add_accounts(
+        [{"uin": "40001", "password": "p1", "token": "t1"}],
+        item_id="900052644277",
+    )
+    assert (added, skipped) == (1, 0)
+
+    worker, _ = await _worker(db)
+    worker.client.order = {
+        "commonData": {
+            "orderId": "2503688126356636370",
+            "orderStatus": "待发货",
+            "buyerInfoVO": {"userNick": "买家小王"},
+        },
+        "itemVO": {"itemInfoLines": [{"key": "规格", "value": "1个"}]},
+        "priceVO": {"totalPrice": "0.50", "auctionPrice": "0.50", "buyNum": "1"},
+    }
+    rule = dict(ACCOUNT_RULE)
+    rule["price_tiers"] = [
+        {"sku_id": "a", "label": "1个", "price": 0.5, "days": 1, "accounts": 1},
+        {"sku_id": "b", "label": "10个", "price": 5.0, "days": 1, "accounts": 10},
+    ]
+    msg = _message()
+    msg.quantity = 1
+
+    prepared = await worker._prepare_accounts(msg, rule)
+    assert prepared is not None
+    allocation, _amount, _days, content = prepared
+    assert len(allocation.accounts) == 1
+    assert msg.quantity == 1
+    assert "共 1 个账号" in content
 
 
 async def test_purge_expired_link_deletes_accounts(db: Database):

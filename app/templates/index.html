@@ -722,11 +722,11 @@ select.in{appearance:none;background-image:linear-gradient(45deg,transparent 50%
       <p class="tiny muted" id="quota-note" style="margin:-6px 0 0"></p>
       <div id="rule-tier-fields" style="display:none;margin-top:10px">
         <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:7px">
-          <span class="lbl">商品规格与卡密天数</span>
+          <span class="lbl" id="rule-tier-title">商品规格与卡密天数</span>
           <button class="btn" onclick="loadSkus()">拉取规格</button>
         </div>
         <div class="tw"><table>
-          <thead><tr><th>规格</th><th>价格</th><th>卡密天数</th></tr></thead>
+          <thead><tr><th>规格</th><th>价格</th><th id="rule-tier-days-head">卡密天数</th></tr></thead>
           <tbody id="rule-tiers"></tbody>
         </table></div>
         <p class="tiny muted" style="margin-top:7px" id="rule-tier-note">
@@ -1117,6 +1117,10 @@ function parseTiers(raw) {
   if (Array.isArray(raw)) return raw;
   try { return JSON.parse(raw || "[]"); } catch (e) { return []; }
 }
+function isAccountsMode() {
+  var el = document.getElementById("rule-mode");
+  return !!el && el.value === "accounts";
+}
 function defaultDaysForLabel(label) {
   var text = String(label || "");
   if (text.indexOf("年") >= 0) return 365;
@@ -1125,33 +1129,49 @@ function defaultDaysForLabel(label) {
   if (text.indexOf("天") >= 0) return 1;
   return 1;
 }
+function defaultAccountsForLabel(label) {
+  var text = String(label || "");
+  var m = text.match(/(\d+)\s*(个|账号|号|件)/);
+  if (m) return Math.max(1, parseInt(m[1], 10));
+  return 1;
+}
 function renderTiers(tiers) {
   var body = document.getElementById("rule-tiers");
   if (!body) return;
+  var accountsMode = isAccountsMode();
   if (!tiers || !tiers.length) {
     body.innerHTML = "<tr><td colspan='3' class='muted tiny'>还没有规格，点右上角「拉取规格」。</td></tr>";
     return;
   }
   body.innerHTML = tiers.map(function (t) {
+    var value = accountsMode
+      ? (Number(t.accounts) > 0 ? Number(t.accounts)
+          : (Number(t.days) > 0 ? Number(t.days) : defaultAccountsForLabel(t.label)))
+      : t.days;
+    var cls = accountsMode ? "tier-accounts" : "tier-days";
+    var min = accountsMode ? "1" : "0";
     return "<tr data-sku='" + esc(t.sku_id || "") + "' data-label='" + esc(t.label || "规格") +
       "' data-price='" + esc(t.price) + "'><td><b>" + esc(t.label || "规格") + "</b></td>" +
       "<td class='num'>¥" + esc(t.price) + "</td>" +
-      "<td><input class='in tier-days' type='number' min='0' step='1' value='" +
-      esc(t.days) + "' oninput='updateQuotaNote();updatePreview()' /></td></tr>";
+      "<td><input class='in " + cls + "' type='number' min='" + min + "' step='1' value='" +
+      esc(value) + "' oninput='updateQuotaNote();updatePreview()' /></td></tr>";
   }).join("");
 }
 function collectTiers() {
   var rows = document.querySelectorAll("#rule-tiers tr");
+  var accountsMode = isAccountsMode();
   var out = [];
   for (var i = 0; i < rows.length; i++) {
     var row = rows[i];
     if (!row.getAttribute("data-sku")) continue;
-    var input = row.querySelector(".tier-days");
+    var input = row.querySelector(accountsMode ? ".tier-accounts" : ".tier-days");
+    var value = Number(input ? input.value : 0);
     out.push({
       sku_id: row.getAttribute("data-sku") || "",
       label: row.getAttribute("data-label") || "规格",
       price: Number(row.getAttribute("data-price") || 0),
-      days: Number(input ? input.value : 0)
+      days: accountsMode ? 1 : value,
+      accounts: accountsMode ? value : 0
     });
   }
   return out;
@@ -1160,6 +1180,7 @@ async function loadSkus() {
   var itemId = (document.getElementById("rule-item").value || "").trim();
   if (!itemId || itemId === "*") { toast("先在「商品 ID」里选一个具体商品", true); return; }
   if (!S.accounts.length) { toast("先登录一个闲鱼账号", true); return; }
+  var accountsMode = isAccountsMode();
   try {
     var data = await api("/api/accounts/" + S.accounts[0].id + "/items/" + encodeURIComponent(itemId) + "/skus");
     var skus = data.skus || [];
@@ -1173,15 +1194,24 @@ async function loadSkus() {
     RULE_TIERS = skus.map(function (s) {
       var prev = null;
       for (var i = 0; i < old.length; i++) if (old[i].sku_id === s.sku_id) prev = old[i];
+      if (accountsMode) {
+        var prevCount = prev ? Number(prev.accounts || prev.days || 0) : 0;
+        return {
+          sku_id: s.sku_id, label: s.label, price: s.price, days: 1,
+          accounts: prevCount > 0 ? prevCount : defaultAccountsForLabel(s.label)
+        };
+      }
       return {
         sku_id: s.sku_id, label: s.label, price: s.price,
-        days: prev && prev.days > 0 ? prev.days : defaultDaysForLabel(s.label)
+        days: prev && prev.days > 0 ? prev.days : defaultDaysForLabel(s.label),
+        accounts: 0
       };
     });
     RULE_TIER_ITEM = itemId;
     renderTiers(RULE_TIERS);
-    document.getElementById("rule-tier-note").textContent =
-      "已拉取 " + RULE_TIERS.length + " 个规格；按订单实付金额匹配对应档位。";
+    document.getElementById("rule-tier-note").textContent = accountsMode
+      ? "已拉取 " + RULE_TIERS.length + " 个规格；按订单里的「规格」匹配，匹配不到再按实付金额。"
+      : "已拉取 " + RULE_TIERS.length + " 个规格；按订单实付金额匹配对应档位。";
     updateQuotaNote();
     updatePreview();
   } catch (e) { toast(e.message, true); }
@@ -1245,15 +1275,30 @@ function onRuleMeta() {
   var minidaily = mode === "minidaily";
   var accounts = mode === "accounts";
   var durationMode = document.getElementById("rule-duration-mode").value;
+  if (accounts) {
+    durationMode = "tiers";
+    document.getElementById("rule-duration-mode").value = "tiers";
+  }
   var tierMode = durationMode === "tiers";
   var delivery = upstream || minidaily;
+  var tierDelivery = delivery || accounts;
   document.getElementById("rule-instance-field").style.display = upstream ? "grid" : "none";
   document.getElementById("rule-duration-mode-field").style.display = delivery ? "grid" : "none";
   document.getElementById("rule-upstream-fields").style.display = delivery ? "grid" : "none";
   document.getElementById("rule-duration-fields").style.display = delivery && !tierMode ? "grid" : "none";
-  document.getElementById("rule-tier-fields").style.display = delivery && tierMode ? "block" : "none";
+  document.getElementById("rule-tier-fields").style.display = tierDelivery && tierMode ? "block" : "none";
   document.getElementById("rule-fixed-days").disabled = durationMode !== "fixed";
   document.getElementById("rule-days-per-cny").disabled = durationMode !== "per_amount";
+  var tierTitle = document.getElementById("rule-tier-title");
+  if (tierTitle) tierTitle.textContent = accounts ? "商品规格与账号数量" : "商品规格与卡密天数";
+  var tierHead = document.getElementById("rule-tier-days-head");
+  if (tierHead) tierHead.textContent = accounts ? "账号数" : "卡密天数";
+  var tierNote = document.getElementById("rule-tier-note");
+  if (tierNote) {
+    tierNote.textContent = accounts
+      ? "点「拉取规格」获取每个规格的售价，再填这一档每件发多少个账号；实际数量 = 每件账号数 × 订单件数。"
+      : "点「拉取规格」获取天卡/周卡/月卡的售价，再给每一档填卡密天数；某档填 0 表示永久卡。";
+  }
   var content = document.getElementById("rule-content");
   if (minidaily && (!content.value.trim() || content.value === DEFAULT_CARD_CONTENT)) {
     content.value = DEFAULT_QR_CONTENT;
@@ -1270,6 +1315,7 @@ function dayText(days) {
   return n === 0 ? "永久" : n + " 天";
 }
 function sampleDays() {
+  if (isAccountsMode()) return Math.max(1, Number((S.pool && S.pool.ttl_days) || 10));
   var mode = document.getElementById("rule-duration-mode").value;
   if (mode === "fixed") return Math.max(0, Math.round(Number(document.getElementById("rule-fixed-days").value || 0)));
   if (mode === "tiers") {
@@ -1283,7 +1329,6 @@ function sampleDays() {
 function updateQuotaNote() {
   var el = document.getElementById("quota-note");
   var mode = document.getElementById("rule-mode").value;
-  if ((mode !== "upstream" && mode !== "minidaily") || !S.cfg) { el.textContent = ""; return; }
   var itemId = document.getElementById("rule-item").value.trim();
   var info = ITEM_INFO[itemId] || null;
   var price = Number(ITEM_PRICES[itemId] || 0);
@@ -1291,6 +1336,18 @@ function updateQuotaNote() {
   if (title.length > 22) title = title.slice(0, 22) + "…";
   var head = title ? "当前商品「" + title + "」" : "当前商品";
   if (price > 0) head += " ¥" + price;
+  if (mode === "accounts") {
+    var accountTiers = collectTiers();
+    if (!accountTiers.length) {
+      el.textContent = head + " → 按商品规格：先点「拉取规格」，再逐档填账号数";
+      return;
+    }
+    el.textContent = head + " → " + accountTiers.map(function (t) {
+      return (t.label || "规格") + " ¥" + t.price + " = " + (Number(t.accounts) || 0) + " 个账号";
+    }).join("　·　") + "　（实际 = 每件账号数 × 订单件数）";
+    return;
+  }
+  if ((mode !== "upstream" && mode !== "minidaily") || !S.cfg) { el.textContent = ""; return; }
   var durationMode = document.getElementById("rule-duration-mode").value;
   if (durationMode === "tiers") {
     var tiers = collectTiers();
@@ -1353,21 +1410,31 @@ async function saveRule() {
   if (!content.trim()) { toast("发货文案不能为空，否则买家会收到空消息", true); return; }
   var mode = document.getElementById("rule-mode").value;
   var minidaily = mode === "minidaily";
+  var accounts = mode === "accounts";
   if (mode === "upstream" && !document.getElementById("rule-instance").value) {
     toast("请选择 2018K 实例（先在 .env 配置 XY_2018K_INSTANCES）", true); return;
   }
   var itemId = document.getElementById("rule-item").value.trim() || "*";
   var durationMode = document.getElementById("rule-duration-mode").value;
+  if (accounts) durationMode = "tiers";
   var tiers = collectTiers();
   var fixedDays = Number(document.getElementById("rule-fixed-days").value || 0);
   if (minidaily && !(fixedDays >= 0)) {
     toast("二维码挂载天数不能为负数", true); return;
   }
-  if ((mode === "upstream" || minidaily) && durationMode === "tiers") {
-    if (!tiers.length) { toast("先点「拉取规格」，再给每个规格填天数", true); return; }
+  if ((mode === "upstream" || minidaily || accounts) && durationMode === "tiers") {
+    if (!tiers.length) {
+      toast(accounts ? "先点「拉取规格」，再给每个规格填账号数" : "先点「拉取规格」，再给每个规格填天数", true);
+      return;
+    }
     if (RULE_TIER_ITEM !== itemId) { toast("当前规格不属于这个商品，请重新点「拉取规格」", true); return; }
     for (var i = 0; i < tiers.length; i++) {
-      if (!(tiers[i].days >= 0)) { toast("规格「" + tiers[i].label + "」的天数不能为负数", true); return; }
+      if (accounts && !(tiers[i].accounts >= 1)) {
+        toast("规格「" + tiers[i].label + "」的账号数至少填 1", true); return;
+      }
+      if (!accounts && !(tiers[i].days >= 0)) {
+        toast("规格「" + tiers[i].label + "」的天数不能为负数", true); return;
+      }
     }
   }
   var body = JSON.stringify({

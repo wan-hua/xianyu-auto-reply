@@ -247,6 +247,10 @@ class Settings:
     account_link_ttl_days: int = field(
         default_factory=lambda: max(1, _int("XY_ACCOUNT_LINK_TTL_DAYS", 10))
     )
+    #: 单笔订单最多自动发多少个账号；按规格数量 × 购买件数计算后再校验。
+    account_max_quantity: int = field(
+        default_factory=lambda: max(1, min(5000, _int("XY_ACCOUNT_MAX_QUANTITY", 2000)))
+    )
 
     # WebSocket 心跳间隔（秒）。对齐网页端：首跳立即发，之后每 10 秒一次。
     heartbeat_interval: float = field(default_factory=lambda: _float("XY_HEARTBEAT_INTERVAL", 10.0))

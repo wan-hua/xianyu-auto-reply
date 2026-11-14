@@ -65,6 +65,56 @@ def _quantity_from_order(order: dict[str, Any] | None) -> int:
         return 1
 
 
+def _order_spec_label(order: dict[str, Any] | None) -> str:
+    """从订单详情里取商品规格文本（itemVO.itemInfoLines 的「规格」行）。"""
+    if not isinstance(order, dict):
+        return ""
+    item = order.get("itemVO") if isinstance(order.get("itemVO"), dict) else {}
+    if not item and isinstance(order.get("item"), dict):
+        item = order["item"]
+    lines = item.get("itemInfoLines")
+    if isinstance(lines, dict):
+        lines = [lines]
+    if not isinstance(lines, list):
+        return ""
+    values: list[str] = []
+    for line in lines:
+        if not isinstance(line, dict):
+            continue
+        key = str(line.get("key") or "").strip()
+        value = str(line.get("value") or "").strip()
+        if value and key in ("规格", "商品规格", "SKU", "sku", "属性"):
+            values.append(value)
+    return " / ".join(values)
+
+
+def _pick_tier_for_order(
+    tiers: list[dict[str, Any]], order: dict[str, Any] | None, amount_cny: float | None
+) -> dict[str, Any] | None:
+    """优先按订单里的规格文本匹配档位，匹配不到再按实付金额。"""
+    label = _order_spec_label(order)
+    if label:
+        normalized = "".join(label.split()).lower()
+        for tier in tiers:
+            if "".join(str(tier.get("label") or "").split()).lower() == normalized:
+                return tier
+    return pick_price_tier(tiers, amount_cny)
+
+
+def _tier_accounts(tier: dict[str, Any] | None) -> int:
+    """账号池档位每件发多少个账号；accounts 缺失时兼容旧规则用 days。"""
+    if not isinstance(tier, dict):
+        return 0
+    for key in ("accounts", "days"):
+        try:
+            value = int(float(tier.get(key) or 0))
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return value
+    return 0
+
+
 def _preview(text: str, limit: int = 120) -> str:
     """日志里只放前一小段，长话术文案打全会把日志刷爆。"""
     one_line = " ".join(str(text or "").split())
@@ -1693,11 +1743,13 @@ class AccountWorker:
             return None
 
         quantity = max(1, int(msg.quantity or 1))
+        buy_num = quantity
         amount_cny = msg.amount_cny_hint
         order = await self._find_order_cached(msg.order_id)
         if order is not None:
             await self._name_from_order(msg, order)
-            quantity = max(quantity, _quantity_from_order(order))
+            buy_num = max(1, _quantity_from_order(order))
+            quantity = max(quantity, buy_num)
             msg.quantity = quantity
             if amount_cny is None:
                 try:
@@ -1710,9 +1762,29 @@ class AccountWorker:
             logger.warning("[%s] 账号池模式查不到订单 %s 缓存，按消息里的件数 %s 处理",
                            self.name, msg.order_id, quantity)
 
-        if quantity > max(1, int(settings.max_order_quantity)):
+        # 账号池规则按商品规格配置「每件发多少个账号」；没配置规格时沿用订单件数。
+        tiers = parse_price_tiers(rule.get("price_tiers"))
+        if tiers:
+            tier = _pick_tier_for_order(tiers, order, amount_cny)
+            per_unit = _tier_accounts(tier)
+            if per_unit > 0:
+                quantity = per_unit * buy_num
+                msg.quantity = quantity
+                logger.info(
+                    "[%s] 账号池规格 %s：每件 %s 个 × %s 件 = %s 个账号",
+                    self.name, (tier or {}).get("label") or "未命名", per_unit, buy_num, quantity,
+                )
+            else:
+                logger.warning(
+                    "[%s] 账号池规则 %s 未匹配到带账号数的规格（订单规格=%r，金额=%s），按订单件数 %s 处理",
+                    self.name, rule.get("name") or rule.get("item_id"), _order_spec_label(order),
+                    amount_cny, quantity,
+                )
+
+        account_limit = max(1, int(settings.account_max_quantity))
+        if quantity > account_limit:
             await self._record_failure(
-                msg, rule, f"订单数量 {quantity} 超过上限 {settings.max_order_quantity}",
+                msg, rule, f"账号数量 {quantity} 超过上限 {account_limit}",
                 amount_cny=amount_cny, status="account_failed",
             )
             return None

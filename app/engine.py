@@ -114,6 +114,7 @@ def parse_price_tiers(raw: Any) -> list[dict[str, Any]]:
 
     存储形态是 JSON 字符串（数据库 TEXT），也允许直接传 list（测试 / 内部调用）。
     只保留 price >= 0 且 days >= 0 的档位；days=0 表示永久卡。
+    accounts 是账号池模式每档发多少个账号（0 = 未配置，回退按订单件数）。
     坏数据跳过而不是让整条发货链路报错。
     """
     if isinstance(raw, str):
@@ -130,15 +131,17 @@ def parse_price_tiers(raw: Any) -> list[dict[str, Any]]:
         try:
             price = float(item.get("price"))
             days = int(float(item.get("days")))
+            accounts = int(float(item.get("accounts") or 0))
         except (TypeError, ValueError):
             continue
-        if price < 0 or days < 0:
+        if price < 0 or days < 0 or accounts < 0:
             continue
         tiers.append({
             "sku_id": str(item.get("sku_id") or ""),
             "label": str(item.get("label") or "规格"),
             "price": round(price, 2),
             "days": days,
+            "accounts": accounts,
         })
     return tiers
 

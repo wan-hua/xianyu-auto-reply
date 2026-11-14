@@ -359,6 +359,23 @@ async def test_rule_accepts_price_tiers(client):
     assert [t["days"] for t in tiers] == [1, 7, 30]
 
 
+async def test_rule_accepts_account_tiers(client):
+    res = await client.post("/api/rules", json={
+        "name": "账号池多规格", "item_id": "1100101765658", "mode": "accounts",
+        "content": "链接：{link}，共 {quantity} 个账号，{days} 天内有效",
+        "duration_mode": "tiers",
+        "price_tiers": [
+            {"sku_id": "s1", "label": "1个", "price": 0.5, "days": 1, "accounts": 1},
+            {"sku_id": "s2", "label": "10个", "price": 5.0, "days": 1, "accounts": 10},
+        ],
+    })
+    assert res.status_code == 200
+    rule = (await client.get("/api/rules")).json()[0]
+    assert rule["mode"] == "accounts"
+    tiers = json.loads(rule["price_tiers"]) if isinstance(rule["price_tiers"], str) else rule["price_tiers"]
+    assert [t["accounts"] for t in tiers] == [1, 10]
+
+
 async def test_rule_accepts_minidaily_mode(client):
     res = await client.post("/api/rules", json={
         "name": "MiniDaily 月卡", "item_id": "1089011827182", "mode": "minidaily",
