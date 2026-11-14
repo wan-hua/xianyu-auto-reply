@@ -1832,7 +1832,7 @@ class AccountWorker:
                 content = (
                     "你好 {buyer}，这是你的专属账号链接：\n\n{link}\n\n"
                     "共 {quantity} 个账号，链接 {days} 天内有效。"
-                    "打开后可逐个查看账号、密码、注册时间和凭证，也可下载原始 JSON。"
+                    "打开后可逐个查看账号、密码、注册时间，也可下载原始 JSON。"
                 )
                 content = render(
                     content,

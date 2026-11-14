@@ -334,6 +334,8 @@ async def test_public_account_page_and_downloads(web_client, db: Database):
     page = await web_client.get(f"/a/{token}")
     assert page.status_code == 200
     assert "10001" in page.text and "10002" in page.text
+    assert "id=\"credentials\"" not in page.text
+    assert "凭证" not in page.text
     assert "no-store" in page.headers["cache-control"]
     assert page.headers["x-robots-tag"].startswith("noindex")
 

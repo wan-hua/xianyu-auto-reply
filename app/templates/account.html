@@ -62,7 +62,6 @@
       <div class="k">账号</div><div class="v" id="uin">—</div>
       <div class="k">密码</div><div class="v"><span class="secret" id="password">—</span><button class="copy" onclick="copyField('password')">复制</button></div>
       <div class="k">注册时间</div><div class="v" id="reg_time">—</div>
-      <div class="k">凭证</div><div class="v" id="credentials">—</div>
     </div>
 
     <div class="section">
@@ -88,11 +87,6 @@
 <script>
 const DATA = __DATA__;
 const TOKEN = "__TOKEN__";
-const LABELS = {
-  token: "token", ticket: "ticket", s2_sign: "s2_sign", device_id: "device_id",
-  session_id: "session_id", access_token: "access_token", refresh_token: "refresh_token",
-  apiid: "apiid", version: "version", isnewuser: "isnewuser"
-};
 let index = 0;
 
 function esc(value) {
@@ -120,12 +114,6 @@ function render() {
   document.getElementById("password").textContent = a.password || "—";
   document.getElementById("reg_time").textContent = fmtTime(a.reg_time);
 
-  const rows = [];
-  for (const key of Object.keys(LABELS)) {
-    if (a[key] == null || a[key] === "") continue;
-    rows.push("<div><span class='k'>" + esc(LABELS[key]) + "：</span><span class='secret'>" + esc(a[key]) + "</span></div>");
-  }
-  document.getElementById("credentials").innerHTML = rows.length ? rows.join("") : "—";
   document.getElementById("json").textContent = JSON.stringify(a, null, 2);
   document.getElementById("prev").disabled = index <= 0;
   document.getElementById("next").disabled = index >= total - 1;
