@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import html
 import ipaddress
+import json
 import logging
 import re
 import time
@@ -18,6 +20,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
+from .account_pool import parse_accounts
 from .autoreply import KINDS, MATCH_TYPES
 from .config import (
     K2018Instance,
@@ -37,6 +40,38 @@ logger = logging.getLogger(__name__)
 
 TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
 _TEMPLATE_HTML: str | None = None
+_ACCOUNT_TEMPLATE_HTML: str | None = None
+
+
+def _safe_filename(value: str, fallback: str = "account") -> str:
+    """下载文件名只保留安全字符，避免 uin/订单号里的符号破坏响应头。"""
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(value or "")).strip("._")
+    return (cleaned or fallback)[:80]
+
+
+def _account_page_headers() -> dict[str, str]:
+    return {
+        "Cache-Control": "no-store, no-cache, must-revalidate, private",
+        "Pragma": "no-cache",
+        "X-Robots-Tag": "noindex, nofollow, noarchive",
+        "Referrer-Policy": "no-referrer",
+    }
+
+
+def _account_error_page(status_code: int, title: str, detail: str) -> HTMLResponse:
+    body = (
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+        "<meta name=\"robots\" content=\"noindex,nofollow\"><title>"
+        + html.escape(title)
+        + "</title><style>body{margin:0;background:#f5f6f8;color:#1b1f24;"
+        "font:15px/1.7 -apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC',sans-serif}"
+        "main{max-width:560px;margin:12vh auto;padding:28px;background:#fff;border:1px solid #e5e7eb;"
+        "border-radius:14px}h1{font-size:20px;margin:0 0 10px}p{color:#6b7280;margin:0}</style>"
+        "</head><body><main><h1>" + html.escape(title) + "</h1><p>" + html.escape(detail)
+        + "</p></main></body></html>"
+    )
+    return HTMLResponse(body, status_code=status_code, headers=_account_page_headers())
 
 
 class AccountIn(BaseModel):
@@ -87,7 +122,7 @@ class RuleIn(BaseModel):
     name: str = Field(min_length=1, max_length=64)
     item_id: str = Field(default="*", max_length=64)
     enabled: bool = True
-    mode: str = Field(default="text", pattern="^(text|card|upstream|minidaily)$")
+    mode: str = Field(default="text", pattern="^(text|card|upstream|minidaily|accounts)$")
     content: str = Field(default="", max_length=5000)
     auto_confirm: bool = False
     priority: int = 0
@@ -131,6 +166,14 @@ class CardsIn(BaseModel):
     item_id: str = Field(default="*", max_length=64)
     contents: list[Annotated[str, Field(max_length=2000)]] = Field(default_factory=list)
     raw_text: str = Field(default="", max_length=1_000_000)
+
+
+class AccountPoolIn(BaseModel):
+    """账号池导入：raw_text 可以是 JSON 数组、JSONL 或逐行文本。"""
+
+    item_id: str = Field(default="*", max_length=64)
+    filename: str = Field(default="", max_length=200)
+    raw_text: str = Field(min_length=1, max_length=10_000_000)
 
 
 def k2018_view() -> dict[str, Any]:
@@ -291,13 +334,29 @@ def create_app(db: Database | None = None, manager: WorkerManager | None = None)
                     except Exception as exc:
                         logger.warning("清理消息流水失败：%s", exc)
 
+        async def _purge_account_links() -> None:
+            """每小时清理过期账号链接；启动时也先扫一遍，避免过期数据跨重启残留。"""
+            while True:
+                try:
+                    deleted = await database.purge_expired_account_links()
+                    if deleted["links"] or deleted["accounts"]:
+                        logger.info(
+                            "清理过期账号链接：%s 条链接、%s 个账号",
+                            deleted["links"], deleted["accounts"],
+                        )
+                except Exception as exc:
+                    logger.warning("清理过期账号链接失败：%s", exc)
+                await asyncio.sleep(3600)
+
         memory_task = asyncio.create_task(_memory_watch(), name="memory-watch")
         prune_task = asyncio.create_task(_prune_messages(), name="message-prune")
+        account_purge_task = asyncio.create_task(_purge_account_links(), name="account-link-purge")
         try:
             yield
         finally:
             memory_task.cancel()
             prune_task.cancel()
+            account_purge_task.cancel()
             await mgr.stop_all()
             await app.state.qr.close()
 
@@ -500,6 +559,107 @@ def create_app(db: Database | None = None, manager: WorkerManager | None = None)
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
         return {"status": "ok"}
+
+    # -------------------------------------------------------------- 买家账号链接
+    # 这些路由不挂管理口令：买家只拿到不可猜的 token。仍然经过 Host 白名单和
+    # 同源/安全头中间件；响应自己带 no-store / noindex，避免被缓存或索引。
+
+    async def _public_account_link(token: str) -> tuple[dict[str, Any] | None, int]:
+        if not token or len(token) > 200:
+            return None, 404
+        link = await database.get_account_link(token)
+        if link is None:
+            return None, 404
+        if link["expired"]:
+            # 过期后立即清掉，不等后台每小时任务
+            try:
+                await database.purge_expired_account_links()
+            except Exception as exc:  # pragma: no cover - 清理失败不影响 410
+                logger.warning("清理过期账号链接失败：%s", exc)
+            return None, 410
+        await database.touch_account_link(token)
+        return link, 200
+
+    def _render_account_page(link: dict[str, Any], token: str) -> HTMLResponse:
+        global _ACCOUNT_TEMPLATE_HTML
+        if _ACCOUNT_TEMPLATE_HTML is None:
+            _ACCOUNT_TEMPLATE_HTML = (TEMPLATE_DIR / "account.html").read_text(encoding="utf-8")
+        accounts = list(link.get("accounts") or [])
+        payload = {
+            "accounts": accounts,
+            "count": len(accounts),
+            "expires_at": link.get("expires_at", ""),
+            "order_id": link.get("order_id", ""),
+        }
+        # </script> 必须转义，否则账号字段里的文本可以提前闭合脚本标签
+        data = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+        page = _ACCOUNT_TEMPLATE_HTML.replace("__DATA__", data).replace("__TOKEN__", token)
+        return HTMLResponse(page, headers=_account_page_headers())
+
+    @app.get("/a/{token}", response_class=HTMLResponse)
+    async def account_link_page(token: str) -> HTMLResponse:
+        link, status = await _public_account_link(token)
+        if link is None:
+            if status == 410:
+                return _account_error_page(410, "链接已过期", "账号信息已按约定删除，请联系卖家重新发货。")
+            return _account_error_page(404, "链接不存在", "请检查链接是否完整，或联系卖家重新发货。")
+        return _render_account_page(link, token)
+
+    @app.get("/a/{token}/data", dependencies=[])
+    async def account_link_data(token: str) -> JSONResponse:
+        link, status = await _public_account_link(token)
+        if link is None:
+            detail = "链接已过期" if status == 410 else "链接不存在"
+            return JSONResponse({"detail": detail}, status_code=status, headers=_account_page_headers())
+        return JSONResponse(
+            {
+                "order_id": link.get("order_id", ""),
+                "expires_at": link.get("expires_at", ""),
+                "count": len(link.get("accounts") or []),
+                "accounts": link.get("accounts") or [],
+            },
+            headers=_account_page_headers(),
+        )
+
+    @app.get("/a/{token}/download")
+    async def account_link_download(token: str, index: int = 0) -> Response:
+        link, status = await _public_account_link(token)
+        if link is None:
+            detail = "链接已过期" if status == 410 else "链接不存在"
+            return JSONResponse({"detail": detail}, status_code=status, headers=_account_page_headers())
+        accounts = list(link.get("accounts") or [])
+        if index < 0 or index >= len(accounts):
+            return JSONResponse({"detail": "账号序号超出范围"}, status_code=400, headers=_account_page_headers())
+        account = accounts[index]
+        filename = "account-" + _safe_filename(str(account.get("uin") or "unknown")) + ".json"
+        return Response(
+            content=json.dumps(account, ensure_ascii=False, indent=2),
+            media_type="application/json; charset=utf-8",
+            headers={
+                **_account_page_headers(),
+                "Content-Disposition": f'attachment; filename="{filename}"',
+            },
+        )
+
+    @app.get("/a/{token}/download/all")
+    async def account_link_download_all(token: str) -> Response:
+        link, status = await _public_account_link(token)
+        if link is None:
+            detail = "链接已过期" if status == 410 else "链接不存在"
+            return JSONResponse({"detail": detail}, status_code=status, headers=_account_page_headers())
+        accounts = list(link.get("accounts") or [])
+        lines = "\n".join(json.dumps(item, ensure_ascii=False) for item in accounts)
+        if lines:
+            lines += "\n"
+        filename = "accounts-" + _safe_filename(str(link.get("order_id") or "order")) + ".jsonl"
+        return Response(
+            content=lines,
+            media_type="application/x-ndjson; charset=utf-8",
+            headers={
+                **_account_page_headers(),
+                "Content-Disposition": f'attachment; filename="{filename}"',
+            },
+        )
 
     # -------------------------------------------------------------- 账号
 
@@ -763,6 +923,37 @@ def create_app(db: Database | None = None, manager: WorkerManager | None = None)
     async def delete_card(card_id: int) -> dict[str, bool]:
         await database.delete_card(card_id)
         return {"ok": True}
+
+    # -------------------------------------------------------------- 账号池
+
+    @app.get("/api/account-pool", dependencies=guard)
+    async def account_pool(status: str | None = None) -> dict[str, Any]:
+        accounts = await database.list_account_pool(status, limit=500)
+        return {
+            "accounts": accounts,
+            "stock": await database.account_pool_stock(),
+            "links": await database.list_account_links(20),
+            "base": settings.account_link_base.rstrip("/"),
+            "ttl_days": settings.account_link_ttl_days,
+        }
+
+    @app.post("/api/account-pool", dependencies=guard)
+    async def import_account_pool(payload: AccountPoolIn) -> dict[str, Any]:
+        parsed = parse_accounts(payload.raw_text, payload.filename)
+        if not parsed.ok:
+            detail = "；".join(parsed.errors[:5]) or "没有解析到可用账号（至少需要 uin 和 password）"
+            raise HTTPException(status_code=400, detail=detail)
+        added, skipped = await database.add_accounts(parsed.accounts, payload.item_id)
+        return {
+            "added": added,
+            "skipped": skipped,
+            "parsed": len(parsed.accounts),
+            "errors": parsed.errors[:20],
+        }
+
+    @app.delete("/api/account-pool/{account_id}", dependencies=guard)
+    async def delete_account_pool(account_id: int) -> dict[str, bool]:
+        return {"ok": await database.delete_available_account(account_id)}
 
     # -------------------------------------------------------------- 记录
 

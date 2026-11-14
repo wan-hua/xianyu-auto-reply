@@ -25,7 +25,7 @@ AUTH_BLOCKED_REASON = "真人文本消息，订单未经核实，不自动发货
 class Decision:
     """一条消息的处理结论。"""
 
-    action: str  # "deliver" | "provision" | "invite" | "skip"
+    action: str  # "deliver" | "provision" | "invite" | "accounts" | "skip"
     reason: str = ""
     rule: dict[str, Any] | None = None
     content: str = ""
@@ -33,6 +33,8 @@ class Decision:
     #: 一次下单买多件时，卡密池锁定的全部卡；card_id 保留第一张兼容旧逻辑
     card_ids: list[int] = field(default_factory=list)
     card_code: str | None = None
+    #: 账号池专属链接的 token；发送失败时用它把账号放回池子
+    account_token: str | None = None
     amount_cny: float | None = None
     #: 2018K 卡密天数（旧的 quota_usd 已随 new-api 一起移除）
     days: int | None = None
@@ -42,7 +44,7 @@ class Decision:
 
     @property
     def should_deliver(self) -> bool:
-        return self.action in ("deliver", "provision", "invite")
+        return self.action in ("deliver", "provision", "invite", "accounts")
 
     @property
     def needs_provision(self) -> bool:
@@ -51,6 +53,10 @@ class Decision:
     @property
     def needs_invite(self) -> bool:
         return self.action == "invite"
+
+    @property
+    def needs_accounts(self) -> bool:
+        return self.action == "accounts"
 
 
 def pick_rule(rules: list[dict[str, Any]], item_id: str | None) -> dict[str, Any] | None:
@@ -74,8 +80,8 @@ def pick_rule(rules: list[dict[str, Any]], item_id: str | None) -> dict[str, Any
 def render(template: str, *, buyer_name: str = "", item_id: str | None = None,
            order_id: str | None = None, card: str = "",
            amount_cny: float | None = None, days: int | None = None,
-           qr_url: str = "") -> str:
-    """渲染发货文案，支持 {buyer} {item_id} {order_id} {card} {qr_url} {date} {amount} {days}。
+           qr_url: str = "", link: str = "", quantity: int = 1) -> str:
+    """渲染发货文案，支持 {buyer} {item_id} {order_id} {card} {qr_url} {link} {date} {amount} {days} {quantity}。
 
     旧模板里的 {quota} 保留为 {days} 的别名，避免升级后老文案里的占位符变成空。
     """
@@ -85,6 +91,8 @@ def render(template: str, *, buyer_name: str = "", item_id: str | None = None,
         "order_id": order_id or "",
         "card": card,
         "qr_url": qr_url,
+        "link": link,
+        "quantity": str(max(1, int(quantity or 1))),
         "date": time.strftime("%Y-%m-%d %H:%M:%S"),
         "amount": "" if amount_cny is None else f"{amount_cny:.2f}",
         # 0 天在 2018K 约定为永久卡；文案里直接显示「永久」，不显示 0
@@ -216,6 +224,10 @@ class DeliveryEngine:
             return Decision("invite", reason="订单触发，命中 MiniDaily 二维码规则 " + str(rule["name"]),
                             rule=rule, quantity=max(1, int(msg.quantity or 1)),
                             auto_confirm=bool(rule["auto_confirm"]))
+        if rule["mode"] == "accounts":
+            return Decision("accounts", reason="订单触发，命中账号池规则 " + str(rule["name"]),
+                            rule=rule, quantity=max(1, int(msg.quantity or 1)),
+                            auto_confirm=bool(rule["auto_confirm"]))
 
         return await self._materialize(rule, msg)
 
@@ -265,6 +277,10 @@ class DeliveryEngine:
             return Decision("invite", reason="命中 MiniDaily 二维码规则 " + str(rule["name"]), rule=rule,
                             quantity=max(1, int(msg.quantity or 1)),
                             auto_confirm=bool(rule["auto_confirm"]))
+        if rule["mode"] == "accounts":
+            return Decision("accounts", reason="命中账号池规则 " + str(rule["name"]), rule=rule,
+                            quantity=max(1, int(msg.quantity or 1)),
+                            auto_confirm=bool(rule["auto_confirm"]))
 
         return await self._materialize(rule, msg)
 
@@ -291,6 +307,7 @@ class DeliveryEngine:
             item_id=msg.item_id,
             order_id=msg.order_id,
             card="\n".join(card_texts),
+            quantity=quantity,
         )
         if not content.strip():
             for card_id in card_ids:

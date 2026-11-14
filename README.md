@@ -25,6 +25,7 @@
   多规格商品（天卡/周卡/月卡）会从闲鱼商品详情拉取每个 SKU 的真实价格，逐档设置天数。
   多件订单会按件数发多张卡/多个 MiniDaily 邀请；默认单笔最多 50 件（`XY_MAX_ORDER_QUANTITY`）。
 - **卡密池**：按商品分池 + 通用池，出库即锁定（`UPDATE ... WHERE status = available`），不会重复发同一张。
+- **账号池**：上传 JSON / JSONL / TXT 账号文件，按商品分池；下单后按件数分配账号并发送专属链接，买家可逐组查看、下载原始 JSON。链接默认 10 天有效，到期自动删除链接和账号记录。
 - **自动确认发货**：可选调用 `mtop.taobao.idle.logistic.consign.dummy` 完成虚拟商品免物流发货。
 - **自动回复**：两条独立的路子 —— **商品自动回复**（买家针对某商品说任何话就回一条）和
   **关键词自动回复**（话里命中关键词才回）。两者都支持商品范围、包含/完全一致/正则匹配、
@@ -283,6 +284,35 @@ XY_MINIDAILY_TOKEN=你的控制台令牌
 规则弹窗选「MiniDaily 二维码（扫码入池）」，填挂载天数；保存后新订单会生成链接并发送。
 失败会记 `invite_failed`，详情里带 MiniDaily 返回的错误；已生成的邀请过期后自动失效，无需删卡。
 
+## 接账号池（专属链接发货）
+
+后台「账号池」页可以直接上传账号文件，按商品分池；下单后程序从池子里原子分配账号，
+给买家发一条专属链接（默认 `https://scancode.miraclesplus.top/a/<token>`），买家打开后逐组查看账号密码，
+也可以下载当前账号或全部账号的原始 JSON。
+
+- 支持整段 JSON（数组或 `accounts` / `data` / `list` / `items` / `result` 包装）、JSONL、TXT；
+  每行/每条至少要有 `uin` 和 `password`，其余字段（`token`、`ticket`、`s2_sign`、`device_id`、`reg_time` 等）原样保留；
+- 账号原始 JSON 用现有的 Cookie 加密密钥加密落库，`uin` 明文只用于去重和展示；
+- 分配即锁定，账号立刻从「可分配」变成「已分配」；发送失败、确认发货失败或文案渲染失败会整批退回池子；
+- 链接默认 **10 天有效**，买家每打开一次会刷新最后访问时间；到期后后台任务删除链接和账号记录，买家再打开显示已失效；
+- 链接本身是唯一凭证，不需要管理口令；页面带 `noindex`、`no-store`，请不要把链接转发给无关的人；
+- 多件订单按 `priceVO.buyNum` 分配多个账号，一单一条链接，页面里用「上一组 / 下一组」切换。
+
+`.env`：
+
+```bash
+# 买家侧链接前缀；生产建议单独域名，和后台面板分开
+XY_ACCOUNT_LINK_BASE=https://scancode.miraclesplus.top
+# 链接有效期（天），到期删除链接和账号
+XY_ACCOUNT_LINK_TTL_DAYS=10
+```
+
+规则弹窗选「账号池（专属链接）」，发货文案里用 `{link}` 或 `{card}` 放链接（两者等价），
+还支持 `{quantity}`（本单账号数）和 `{days}`（链接有效天数）。失败会记 `account_failed`，详情里带原因。
+
+> 反代需要把 `scancode.miraclesplus.top` 也加入 `XY_ALLOWED_HOSTS`，并把 `/a/` 反代到本服务；
+> nginx 的 access log 建议对 `/a/` 关闭或脱敏，避免 token 落盘。
+
 ## 订单自动化（求小红花 / 提醒收货 / 评价）
 
 后台「设置 → 订单自动化」有三个默认关闭的开关：
@@ -308,8 +338,8 @@ XY_MINIDAILY_TOKEN=你的控制台令牌
 | 字段 | 说明 |
 | --- | --- |
 | 商品 ID | 目标商品 ID；`*` 为通配规则。有商品专属规则时优先用它 |
-| 模式 | `upstream` 2018K 卡密（推荐）；`minidaily` MiniDailyReward 扫码入池；`card` 本地卡密池；`text` 固定文案 |
-| 发货文案 | 支持变量 `{card}` `{qr_url}` `{buyer}` `{item_id}` `{order_id}` `{date}` `{amount}` `{days}`（`{quota}` 作为 `{days}` 的别名保留） |
+| 模式 | `upstream` 2018K 卡密（推荐）；`minidaily` MiniDailyReward 扫码入池；`accounts` 账号池专属链接；`card` 本地卡密池；`text` 固定文案 |
+| 发货文案 | 支持变量 `{card}` `{link}` `{qr_url}` `{buyer}` `{item_id}` `{order_id}` `{date}` `{amount}` `{days}` `{quantity}`（`{quota}` 作为 `{days}` 的别名保留；账号池模式 `{card}` 与 `{link}` 等价） |
 | 2018K 实例 | 上游模式必填：这条规则在哪个实例上建卡密（Miracles / MiraclesX64） |
 | 卡密时长 | 上游模式：默认「本商品固定天数」；多规格选「按商品规格」逐档设天数；也可选「每 1 元 = N 天」 |
 | 自动确认 | 勾选后，**先**调用免物流发货接口确认成功，再发送卡密；确认失败（如 ORDER_STATUS_ERROR）不发送卡密，订单记为 confirm_failed |
@@ -465,6 +495,8 @@ XY_MINIDAILY_TOKEN=你的控制台令牌
 | `XY_ORDER_CACHE_TTL` | `30` | 同一订单详情缓存秒数（补商品 ID 与取金额共用一次查询），0 = 不缓存 |
 | `XY_ORDER_AMOUNT_UNIT` | `auto` | 订单金额单位：`auto` / `yuan` / `fen` |
 | `XY_MAX_ORDER_CNY` | `0` | 单笔订单金额上限（元），0 = 不限 |
+| `XY_ACCOUNT_LINK_BASE` | `https://scancode.miraclesplus.top` | 账号池买家链接前缀 |
+| `XY_ACCOUNT_LINK_TTL_DAYS` | `10` | 账号池链接有效期（天），到期删除链接和账号 |
 | `XY_2018K_OPENID` | 空 | 2018K OpenId（32 位十六进制，同时是 AES 密钥） |
 | `XY_2018K_INSTANCES` | 空 | 实例列表，如 `Miracles=实例ID1,MiraclesX64=实例ID2` |
 | `XY_2018K_API_BASE` | `https://api.2018k.cn/v3` | 2018K 公开 API 地址 |
@@ -487,14 +519,15 @@ app/autoreply.py   自动回复匹配（商品 / 关键词）→ 文案渲染（
 app/money.py       订单金额解析（元/分自动识别）
 app/k2018.py       2018K 公开 API / 后台 API 客户端（AES 加密、建卡、删卡）
 app/upstream.py    2018K 建卡门面：实例校验、建卡、失败回滚、备注命名
+app/account_pool.py 账号文件解析（JSON / JSONL / TXT）与字段归一化
 app/qrlogin.py     闲鱼扫码登录（passport 二维码流程）
-app/db.py          SQLite 存储（账号 / 规则 / 卡密 / 订单 / 消息）
+app/db.py          SQLite 存储（账号 / 规则 / 卡密 / 账号池 / 订单 / 消息）
 app/runner.py      账号级 Worker：连接、收帧、回执、决策、发货、记录
 app/web.py         FastAPI 管理接口 + 内嵌 HTML 后台
 app/daemon.py      进程控制：pid 文件、单实例锁、SIGTERM/SIGKILL、端口等待
 start.sh           唯一入口：自动建 venv / 装依赖，再转给 ctl.py
 ctl.py             启停子命令实现（一般不用直接调）
-tests/             约 300 个单元 / 集成测试，全部离线运行
+tests/             370+ 个单元 / 集成测试，全部离线运行
 ```
 
 ## 测试

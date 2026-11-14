@@ -236,6 +236,18 @@ class Settings:
     #: 开启自动化时写入；只处理这个时间之后创建的订单，避免一开就把历史订单全部打扰一遍。
     social_since: str = field(default_factory=lambda: os.getenv("XY_SOCIAL_SINCE", "").strip())
 
+    # 账号池发货：下单后生成专属提取链接，买家在链接里逐组查看账号。
+    #: 对外链接前缀；生产建议单独域名，和后台面板分开。
+    account_link_base: str = field(
+        default_factory=lambda: os.getenv(
+            "XY_ACCOUNT_LINK_BASE", "https://scancode.miraclesplus.top"
+        ).rstrip("/")
+    )
+    #: 链接有效期（天）。到期后删除链接和账号记录，买家再打开会看到已失效。
+    account_link_ttl_days: int = field(
+        default_factory=lambda: max(1, _int("XY_ACCOUNT_LINK_TTL_DAYS", 10))
+    )
+
     # WebSocket 心跳间隔（秒）。对齐网页端：首跳立即发，之后每 10 秒一次。
     heartbeat_interval: float = field(default_factory=lambda: _float("XY_HEARTBEAT_INTERVAL", 10.0))
     # ackDiff 同步位点重发间隔（秒）。0 = 只发一次（不推荐）。

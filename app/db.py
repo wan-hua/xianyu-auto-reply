@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import json
 import logging
+import secrets
 import sqlite3
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +68,35 @@ CREATE TABLE IF NOT EXISTS cards (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_cards_pool ON cards (status, item_id);
+
+-- 账号池：一行一个可售账号；payload 是 CookieVault 加密后的完整 JSON。
+-- uin 明文只用于去重和后台展示，密码/token 只存在密文里。
+CREATE TABLE IF NOT EXISTS account_pool (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id TEXT NOT NULL DEFAULT '*',
+    uin TEXT NOT NULL UNIQUE,
+    payload TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'available',
+    link_token TEXT,
+    order_id TEXT,
+    buyer_id TEXT,
+    assigned_at TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_account_pool_stock ON account_pool (status, item_id);
+CREATE INDEX IF NOT EXISTS idx_account_pool_link ON account_pool (link_token);
+
+-- 买家专属链接：token 不可猜，过期后账号行和链接一起物理删除。
+CREATE TABLE IF NOT EXISTS account_links (
+    token TEXT PRIMARY KEY,
+    order_id TEXT,
+    item_id TEXT,
+    account_count INTEGER NOT NULL DEFAULT 1,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    last_viewed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_account_links_expires ON account_links (expires_at);
 
 CREATE TABLE IF NOT EXISTS orders (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -223,6 +253,17 @@ class CardAllocation:
     content: str | None
 
 
+@dataclass(slots=True)
+class AccountAllocation:
+    """一次账号出库的结果：一个链接对应订单里的 N 个账号。"""
+
+    token: str
+    item_id: str
+    order_id: str
+    accounts: list[dict[str, Any]]
+    expires_at: str
+
+
 class Database:
     """极简仓储层。
 
@@ -246,6 +287,7 @@ class Database:
         await conn.execute("PRAGMA journal_mode=WAL")
         await conn.execute("PRAGMA foreign_keys=ON")
         await conn.execute("PRAGMA busy_timeout=5000")
+        await conn.execute("PRAGMA secure_delete=ON")
         return conn
 
     async def init(self) -> None:
@@ -583,6 +625,237 @@ class Database:
 
     async def delete_card(self, card_id: int) -> None:
         await self.execute("DELETE FROM cards WHERE id = ?", (card_id,))
+
+    # ---------------------------------------------------------------- 账号池
+
+    def _encrypt_pool_payload(self, account: dict[str, Any]) -> str:
+        raw = json.dumps(account, ensure_ascii=False, separators=(",", ":"))
+        return self.cookie_vault.encrypt(raw)
+
+    def _decrypt_pool_payload(self, payload: str) -> dict[str, Any]:
+        raw = self.cookie_vault.decrypt(payload)
+        if not raw:
+            raise ValueError(self.cookie_vault.last_error or "账号数据无法解密")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("账号数据不是 JSON 对象")
+        return data
+
+    async def add_accounts(
+        self, accounts: Iterable[dict[str, Any]], item_id: str = "*"
+    ) -> tuple[int, int]:
+        """批量入池；返回 (新增数, uin 重复跳过数)。"""
+        rows = list(accounts)
+        if not rows:
+            return 0, 0
+        ts = now_iso()
+        added = 0
+        skipped = 0
+        conn = await self.connect()
+        try:
+            await conn.execute("BEGIN IMMEDIATE")
+            for account in rows:
+                uin = str(account.get("uin") or "").strip()
+                if not uin:
+                    continue
+                payload = self._encrypt_pool_payload(account)
+                cur = await conn.execute(
+                    "INSERT OR IGNORE INTO account_pool"
+                    " (item_id, uin, payload, status, created_at)"
+                    " VALUES (?, ?, ?, 'available', ?)",
+                    (item_id or "*", uin, payload, ts),
+                )
+                if cur.rowcount:
+                    added += 1
+                else:
+                    skipped += 1
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
+        finally:
+            await conn.close()
+        return added, skipped
+
+    async def list_account_pool(
+        self, status: str | None = None, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        sql = (
+            "SELECT id, item_id, uin, status, link_token, order_id, buyer_id,"
+            " assigned_at, created_at FROM account_pool"
+        )
+        params: list[Any] = []
+        if status:
+            sql += " WHERE status = ?"
+            params.append(status)
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+        return await self.fetch_all(sql, tuple(params))
+
+    async def account_pool_stock(self) -> list[dict[str, Any]]:
+        return await self.fetch_all(
+            "SELECT item_id, status, COUNT(*) AS count FROM account_pool"
+            " GROUP BY item_id, status ORDER BY item_id, status"
+        )
+
+    async def delete_available_account(self, account_id: int) -> bool:
+        conn = await self.connect()
+        try:
+            cur = await conn.execute(
+                "DELETE FROM account_pool WHERE id = ? AND status = 'available'",
+                (account_id,),
+            )
+            await conn.commit()
+            return bool(cur.rowcount)
+        finally:
+            await conn.close()
+
+    async def allocate_accounts(
+        self,
+        item_id: str,
+        order_id: str,
+        buyer_id: str | None,
+        count: int,
+        ttl_days: int,
+    ) -> AccountAllocation | None:
+        """原子地锁定 N 个账号并生成一个专属链接；库存不足返回 None。"""
+        want = max(1, int(count))
+        conn = await self.connect()
+        try:
+            await conn.execute("BEGIN IMMEDIATE")
+            cur = await conn.execute(
+                "SELECT id, item_id, payload FROM account_pool"
+                " WHERE status = 'available' AND (item_id = ? OR item_id = '*')"
+                " ORDER BY CASE WHEN item_id = ? THEN 0 ELSE 1 END, id LIMIT ?",
+                (item_id, item_id, want),
+            )
+            rows = await cur.fetchall()
+            if len(rows) < want:
+                await conn.rollback()
+                return None
+
+            token = secrets.token_urlsafe(32)
+            ts = now_iso()
+            expires_at = (datetime.now() + timedelta(days=max(1, int(ttl_days)))).strftime(
+                "%Y-%m-%d %H:%M:%S"
+            )
+            accounts: list[dict[str, Any]] = []
+            for row in rows:
+                accounts.append(self._decrypt_pool_payload(str(row["payload"])))
+            for row in rows:
+                await conn.execute(
+                    "UPDATE account_pool SET status = 'assigned', link_token = ?,"
+                    " order_id = ?, buyer_id = ?, assigned_at = ? WHERE id = ?",
+                    (token, order_id, buyer_id, ts, row["id"]),
+                )
+            await conn.execute(
+                "INSERT INTO account_links"
+                " (token, order_id, item_id, account_count, expires_at, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (token, order_id, item_id, len(rows), expires_at, ts),
+            )
+            await conn.commit()
+            return AccountAllocation(
+                token=token,
+                item_id=item_id,
+                order_id=order_id,
+                accounts=accounts,
+                expires_at=expires_at,
+            )
+        except Exception:
+            await conn.rollback()
+            raise
+        finally:
+            await conn.close()
+
+    async def release_account_link(self, token: str) -> int:
+        """发货失败时把账号放回池子并删掉链接；返回恢复的账号数。"""
+        conn = await self.connect()
+        try:
+            await conn.execute("BEGIN IMMEDIATE")
+            cur = await conn.execute(
+                "SELECT token FROM account_links WHERE token = ?", (token,)
+            )
+            if await cur.fetchone() is None:
+                await conn.rollback()
+                return 0
+            cur = await conn.execute(
+                "UPDATE account_pool SET status = 'available', link_token = NULL,"
+                " order_id = NULL, buyer_id = NULL, assigned_at = NULL"
+                " WHERE link_token = ?",
+                (token,),
+            )
+            restored = int(cur.rowcount or 0)
+            await conn.execute("DELETE FROM account_links WHERE token = ?", (token,))
+            await conn.commit()
+            return restored
+        except Exception:
+            await conn.rollback()
+            raise
+        finally:
+            await conn.close()
+
+    async def get_account_link(self, token: str) -> dict[str, Any] | None:
+        """读买家链接及账号明文；调用方负责判断是否过期。"""
+        link = await self.fetch_one("SELECT * FROM account_links WHERE token = ?", (token,))
+        if link is None:
+            return None
+        rows = await self.fetch_all(
+            "SELECT payload FROM account_pool WHERE link_token = ? ORDER BY id", (token,)
+        )
+        accounts = [self._decrypt_pool_payload(str(row["payload"])) for row in rows]
+        link["accounts"] = accounts
+        link["expired"] = str(link["expires_at"]) <= now_iso()
+        return link
+
+    async def touch_account_link(self, token: str) -> None:
+        await self.execute(
+            "UPDATE account_links SET last_viewed_at = ? WHERE token = ?",
+            (now_iso(), token),
+        )
+
+    async def list_account_links(self, limit: int = 20) -> list[dict[str, Any]]:
+        return await self.fetch_all(
+            "SELECT token, order_id, item_id, account_count, expires_at, created_at,"
+            " last_viewed_at FROM account_links ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            (limit,),
+        )
+
+    async def purge_expired_account_links(self) -> dict[str, int]:
+        """物理删除过期链接和账号；返回删除数量。"""
+        ts = now_iso()
+        conn = await self.connect()
+        try:
+            await conn.execute("BEGIN IMMEDIATE")
+            cur = await conn.execute(
+                "SELECT token FROM account_links WHERE expires_at <= ?", (ts,)
+            )
+            tokens = [str(row["token"]) for row in await cur.fetchall()]
+            if not tokens:
+                await conn.rollback()
+                return {"links": 0, "accounts": 0}
+            placeholders = ",".join("?" for _ in tokens)
+            cur = await conn.execute(
+                f"DELETE FROM account_pool WHERE link_token IN ({placeholders})", tokens
+            )
+            accounts = int(cur.rowcount or 0)
+            await conn.execute(
+                f"DELETE FROM account_links WHERE token IN ({placeholders})", tokens
+            )
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
+        finally:
+            await conn.close()
+
+        # secure_delete 清掉页内内容，再截断 WAL，避免过期账号残留在日志里
+        conn = await self.connect()
+        try:
+            await conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            await conn.close()
+        return {"links": len(tokens), "accounts": accounts}
 
     # ---------------------------------------------------------------- 订单
 

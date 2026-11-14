@@ -283,6 +283,10 @@ select.in{appearance:none;background-image:linear-gradient(45deg,transparent 50%
         <svg viewBox="0 0 24 24"><circle cx="8" cy="9" r="3.2"/><path d="M10.4 11.4 20 21M17 18l2-2M14.5 15.5l2-2"/></svg>
         <span>卡密池</span>
       </a>
+      <a class="nav-item" data-view="pool" href="#pool">
+        <svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19c.5-3.3 2.7-5.2 5.5-5.2s5 1.9 5.5 5.2"/><path d="M17 7v6M14 10h6"/></svg>
+        <span>账号池</span>
+      </a>
       <a class="nav-item" data-view="messages" href="#messages">
         <svg viewBox="0 0 24 24"><path d="M20 12.5c0 3.6-3.6 6.5-8 6.5-1 0-2-.15-2.9-.42L5 20l1.1-3.2A6.4 6.4 0 0 1 4 12.5C4 8.9 7.6 6 12 6s8 2.9 8 6.5z"/></svg>
         <span>消息流水</span>
@@ -545,6 +549,7 @@ select.in{appearance:none;background-image:linear-gradient(45deg,transparent 50%
                 <option value="confirm_failed">确认发货失败（未发卡）</option>
                 <option value="upstream_failed">2018K 建卡失败</option>
                 <option value="invite_failed">二维码生成失败</option>
+                <option value="account_failed">账号池分配失败</option>
               </select>
             </div>
           </div>
@@ -581,6 +586,50 @@ select.in{appearance:none;background-image:linear-gradient(45deg,transparent 50%
           <div class="card-b tight tw"><table>
             <thead><tr><th>ID</th><th>商品</th><th>内容</th><th>状态</th><th>订单</th><th></th></tr></thead>
             <tbody id="cards"></tbody>
+          </table></div>
+        </div>
+      </section>
+
+      <!-- ============ 账号池 ============ -->
+      <section class="view" id="view-pool">
+        <div class="card">
+          <div class="card-h">
+            <div><h2>导入账号</h2><p class="sub">支持 txt / json / jsonl；每条至少要有 uin 和 password</p></div>
+          </div>
+          <div class="card-b">
+            <div class="row" style="margin-bottom:12px;align-items:flex-end">
+              <label class="field" style="max-width:230px">
+                <span class="lbl">归属商品</span>
+                <input class="in" id="pool-item" value="*" placeholder="商品ID，* = 通用池" />
+              </label>
+              <label class="field" style="max-width:300px">
+                <span class="lbl">选择账号文件</span>
+                <input class="in" type="file" id="pool-file" accept=".txt,.json,.jsonl,application/json,text/plain" onchange="readPoolFile(this)" />
+              </label>
+              <button class="btn primary" onclick="addAccounts()">导入账号</button>
+            </div>
+            <label class="field"><span class="lbl">或直接粘贴</span>
+              <textarea class="in" id="pool-text" rows="6" placeholder='[{"uin":"123456","password":"******","reg_time":1700000000,"token":"..."}]&#10;或每行：账号----密码'></textarea>
+            </label>
+            <p class="tiny muted" id="pool-import-note" style="margin:7px 0 0"></p>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-h">
+            <div><h2>账号库存</h2><p class="sub" id="pool-stock">—</p></div>
+          </div>
+          <div class="card-b tight tw"><table>
+            <thead><tr><th>ID</th><th>商品</th><th>账号</th><th>状态</th><th>订单</th><th>分配时间</th><th></th></tr></thead>
+            <tbody id="pool-accounts"></tbody>
+          </table></div>
+        </div>
+        <div class="card">
+          <div class="card-h">
+            <div><h2>最近链接</h2><p class="sub">链接到期后账号自动从服务器删除；只显示最近 20 条</p></div>
+          </div>
+          <div class="card-b tight tw"><table>
+            <thead><tr><th>创建</th><th>订单</th><th>数量</th><th>到期</th><th>最近访问</th><th>链接</th></tr></thead>
+            <tbody id="pool-links"></tbody>
           </table></div>
         </div>
       </section>
@@ -634,6 +683,7 @@ select.in{appearance:none;background-image:linear-gradient(45deg,transparent 50%
           <select class="in" id="rule-mode" onchange="onRuleMeta()">
             <option value="upstream">2018K 卡密（推荐）</option>
             <option value="minidaily">MiniDaily 二维码（扫码入池）</option>
+            <option value="accounts">账号池（专属链接）</option>
             <option value="card">本地卡密池</option>
             <option value="text">固定文案</option>
           </select></label>
@@ -688,7 +738,7 @@ select.in{appearance:none;background-image:linear-gradient(45deg,transparent 50%
         发完自动点「无需物流发货」</label>
       <label class="field"><span class="lbl">发货文案</span>
         <textarea class="in" id="rule-content" rows="5" oninput="updatePreview()"
-          placeholder="可用变量：{card} 卡密或二维码链接 / {qr_url} 二维码链接 / {buyer} 买家 / {amount} 订单金额 / {days} 天数 / {item_id} / {order_id} / {date}"></textarea>
+          placeholder="可用变量：{card} 卡密或专属链接 / {link} 账号池链接 / {qr_url} 二维码链接 / {buyer} 买家 / {amount} 订单金额 / {days} 天数 / {item_id} / {order_id} / {date}"></textarea>
       </label>
       <div class="field">
         <span class="lbl">买家会收到这样的消息</span>
@@ -815,16 +865,17 @@ function saveAuthToken() {
     history.replaceState(null, "", location.pathname + hash);
   } catch (e) { /* 老浏览器忽略 */ }
 })();
-var S = { accounts: [], status: [], rules: [], replyRules: [], cards: [], stock: [], orders: [], messages: [], cfg: null };
+var S = { accounts: [], status: [], rules: [], replyRules: [], cards: [], stock: [], orders: [], messages: [], cfg: null, pool: { accounts: [], stock: [], links: [], base: "", ttl_days: 10 } };
 var SOCIAL_FORM_LOADED = false;
 var DEFAULT_CARD_CONTENT = "你好 {buyer}，这是你的卡密：\n\n{card}\n\n有效期 {days} 天，如有问题直接回复本消息。";
 var DEFAULT_QR_CONTENT = "你好 {buyer}，这是你的 MiniDailyReward 入池链接：\n\n{qr_url}\n\n挂载天数：{days} 天\n链接 10 分钟内有效，请尽快打开并按页面提示填写迷你号/密码。";
+var DEFAULT_ACCOUNT_CONTENT = "你好 {buyer}，这是你的专属账号链接：\n\n{link}\n\n一次显示一个账号，可上一组 / 下一组；链接 {days} 天内有效，到期后账号会自动删除。";
 var QR_TIMER = null, QR_SID = null, ITEM_PRICES = {}, ITEM_INFO = {}, EDIT_ID = null, TICK = 0;
 var RULE_TIERS = [], RULE_TIER_ITEM = "";
 var K2018_FORM_LOADED = false;
 var REPLY_EDIT_ID = null;
 
-var VIEWS = ["overview", "accounts", "rules", "replies", "orders", "cards", "messages", "settings"];
+var VIEWS = ["overview", "accounts", "rules", "replies", "orders", "cards", "pool", "messages", "settings"];
 var TITLES = {
   overview: ["总览", "运行状况一眼看完"],
   accounts: ["账号", "登录闲鱼账号，管理长连接"],
@@ -832,6 +883,7 @@ var TITLES = {
   replies: ["自动回复", "商品 / 关键词命中就自动回一条私信"],
   orders: ["发货记录", "每一单的结果都在这里"],
   cards: ["卡密池", "本地卡密的进口与出库"],
+  pool: ["账号池", "上传账号文件，按订单发专属链接"],
   messages: ["消息流水", "收到和发出的每一条私信"],
   settings: ["设置", "2018K 实例与接入状态"]
 };
@@ -1191,6 +1243,7 @@ function onRuleMeta() {
   var mode = document.getElementById("rule-mode").value;
   var upstream = mode === "upstream";
   var minidaily = mode === "minidaily";
+  var accounts = mode === "accounts";
   var durationMode = document.getElementById("rule-duration-mode").value;
   var tierMode = durationMode === "tiers";
   var delivery = upstream || minidaily;
@@ -1204,6 +1257,9 @@ function onRuleMeta() {
   var content = document.getElementById("rule-content");
   if (minidaily && (!content.value.trim() || content.value === DEFAULT_CARD_CONTENT)) {
     content.value = DEFAULT_QR_CONTENT;
+  }
+  if (accounts && (!content.value.trim() || content.value === DEFAULT_CARD_CONTENT)) {
+    content.value = DEFAULT_ACCOUNT_CONTENT;
   }
   updateQuotaNote();
   updatePreview();
@@ -1269,11 +1325,14 @@ function updatePreview() {
     if (previewTiers.length) previewAmount = Number(previewTiers[0].price || previewAmount);
   }
   var previewDays = sampleDays();
+  var previewMode = document.getElementById("rule-mode").value;
+  var sampleLink = "https://scancode.miraclesplus.top/a/示例token";
   var sample = {
     buyer: "小明",
     item_id: previewItem || "*",
     order_id: "2503688126356636370",
-    card: "0123456789ABCDEF0123456789ABCDEF",
+    card: previewMode === "accounts" ? sampleLink : "0123456789ABCDEF0123456789ABCDEF",
+    link: sampleLink,
     qr_url: "https://scancode.miraclesplus.top/join?t=示例邀请码",
     date: new Date().toLocaleString("zh-CN"),
     amount: previewAmount.toFixed(2),
@@ -1318,7 +1377,7 @@ async function saveRule() {
     content: content,
     auto_confirm: document.getElementById("rule-confirm").checked,
     priority: Number(document.getElementById("rule-priority").value || 0),
-    software_id: minidaily ? "" : (document.getElementById("rule-instance").value || ""),
+    software_id: (minidaily || mode === "accounts") ? "" : (document.getElementById("rule-instance").value || ""),
     duration_mode: durationMode,
     fixed_days: fixedDays,
     days_per_cny: Number(document.getElementById("rule-days-per-cny").value || 1),
@@ -1554,7 +1613,8 @@ function orderPill(status) {
     send_failed: ["err", "发送失败"],
     confirm_failed: ["err", "确认发货失败（未发卡）"],
     upstream_failed: ["warn", "2018K 建卡失败"],
-    invite_failed: ["warn", "二维码生成失败"]
+    invite_failed: ["warn", "二维码生成失败"],
+    account_failed: ["warn", "账号池分配失败"]
   };
   var m = map[status] || ["plain", status];
   return "<span class='pill " + m[0] + "'><span class='dot'></span>" + esc(m[1]) + "</span>";
@@ -1703,6 +1763,7 @@ function renderRules() {
       ? (r.duration_mode === "tiers" ? "二维码 " + tierText
         : r.duration_mode === "per_amount" ? "二维码每元 " + (r.days_per_cny || 1) + " 天"
         : "二维码挂载 " + dayText(r.fixed_days == null ? 1 : r.fixed_days))
+      : r.mode === "accounts" ? "按订单数量分配 · 链接 " + (S.pool.ttl_days || 10) + " 天"
       : r.mode !== "upstream" ? "<span class='muted'>—</span>"
       : (esc(instanceName(r.software_id)) + "　" + priceText +
         (r.duration_mode === "fixed"
@@ -1710,8 +1771,10 @@ function renderRules() {
           : r.duration_mode === "tiers" ? tierText
           : "每元 " + (r.days_per_cny || 1) + " 天"));
     var modeName = r.mode === "minidaily" ? "MiniDaily 二维码"
-      : r.mode === "upstream" ? "2018K 卡密" : r.mode === "card" ? "本地卡密池" : "固定文案";
-    var modeCls = r.mode === "upstream" ? "info" : r.mode === "minidaily" ? "info" : "plain";
+      : r.mode === "upstream" ? "2018K 卡密"
+      : r.mode === "accounts" ? "账号池（专属链接）"
+      : r.mode === "card" ? "本地卡密池" : "固定文案";
+    var modeCls = (r.mode === "upstream" || r.mode === "minidaily" || r.mode === "accounts") ? "info" : "plain";
     return "<tr><td><b>" + esc(r.name) + "</b></td>" +
       "<td><code>" + esc(r.item_id) + "</code></td>" +
       "<td><span class='pill " + modeCls + "'><span class='dot'></span>" + modeName + "</span></td>" +
@@ -1771,6 +1834,106 @@ function renderCards() {
       "<td class='muted tiny'>" + esc(c.order_id || "—") + "</td>" +
       "<td class='actions'><button class='link danger' onclick='removeCard(" + c.id + ")'>删除</button></td></tr>";
   }).join("") : emptyRow(6, "还没有卡密，把卡密粘到上面的框里导入", "🔑");
+}
+
+function poolLink(token) {
+  var base = (S.pool && S.pool.base) || "https://scancode.miraclesplus.top";
+  return base.replace(/\/+$/, "") + "/a/" + token;
+}
+var POOL_FILE_NAME = "";
+function readPoolFile(input) {
+  var f = input.files && input.files[0];
+  if (!f) return;
+  if (f.size > 10 * 1024 * 1024) {
+    toast("文件超过 10MB，请拆分后再导入", true);
+    input.value = "";
+    return;
+  }
+  POOL_FILE_NAME = f.name || "";
+  var reader = new FileReader();
+  reader.onload = function () {
+    document.getElementById("pool-text").value = String(reader.result || "");
+    document.getElementById("pool-import-note").textContent =
+      "已读取 " + POOL_FILE_NAME + "，点「导入账号」上传；服务端会逐条校验 uin/password。";
+  };
+  reader.onerror = function () { toast("读取文件失败", true); };
+  reader.readAsText(f, "utf-8");
+}
+async function addAccounts() {
+  var raw = (document.getElementById("pool-text").value || "").trim();
+  if (!raw) { toast("先粘贴账号内容或选择文件", true); return; }
+  var itemId = (document.getElementById("pool-item").value || "*").trim() || "*";
+  var note = document.getElementById("pool-import-note");
+  note.textContent = "正在导入…";
+  try {
+    var res = await api("/api/account-pool", {
+      method: "POST",
+      body: JSON.stringify({ item_id: itemId, raw_text: raw, filename: POOL_FILE_NAME })
+    });
+    document.getElementById("pool-text").value = "";
+    document.getElementById("pool-file").value = "";
+    POOL_FILE_NAME = "";
+    note.textContent = "导入完成：新增 " + res.added + " 条，重复跳过 " + res.skipped + " 条" +
+      (res.errors && res.errors.length ? "；" + res.errors.length + " 条有问题：" + res.errors.slice(0, 3).join("；") : "");
+    toast("账号导入完成：新增 " + res.added + " 条");
+    await refresh(true);
+  } catch (e) {
+    note.textContent = e.message || "导入失败";
+    toast(e.message, true);
+  }
+}
+async function removePoolAccount(id) {
+  if (!confirm("从账号池删除这个账号？已分配的账号不能直接删除。")) return;
+  try {
+    var res = await api("/api/account-pool/" + id, { method: "DELETE" });
+    if (!res.ok) toast("只能删除「可售」状态的账号", true);
+    else toast("已删除");
+    await refresh(true);
+  } catch (e) { toast(e.message, true); }
+}
+function renderAccountPool() {
+  var pool = S.pool || { accounts: [], stock: [], links: [], base: "", ttl_days: 10 };
+  var stock = pool.stock || [];
+  var accounts = pool.accounts || [];
+  var links = pool.links || [];
+  var available = 0, assigned = 0;
+  stock.forEach(function (s) {
+    if (s.status === "available") available += Number(s.count) || 0;
+    if (s.status === "assigned") assigned += Number(s.count) || 0;
+  });
+  var stockText = "可售 " + available + " 条 · 已分配 " + assigned + " 条";
+  if (stock.length) {
+    stockText += "　·　" + stock.map(function (s) {
+      return (s.item_id || "*") + " " + (s.status === "available" ? "可售" : "已分配") + " " + s.count;
+    }).join("　·　");
+  }
+  document.getElementById("pool-stock").textContent = stockText;
+
+  document.getElementById("pool-accounts").innerHTML = accounts.length ? accounts.map(function (a) {
+    var status = a.status === "available"
+      ? "<span class='pill ok'><span class='dot'></span>可售</span>"
+      : "<span class='pill warn'><span class='dot'></span>已分配</span>";
+    var action = a.status === "available"
+      ? "<button class='link danger' onclick='removePoolAccount(" + a.id + ")'>删除</button>" : "—";
+    return "<tr><td class='num muted'>" + a.id + "</td>" +
+      "<td><code>" + esc(a.item_id || "*") + "</code></td>" +
+      "<td><code>" + esc(a.uin || "—") + "</code></td>" +
+      "<td>" + status + "</td>" +
+      "<td class='muted tiny'>" + esc(a.order_id || "—") + "</td>" +
+      "<td class='muted tiny'>" + esc(a.assigned_at || "—") + "</td>" +
+      "<td class='actions'>" + action + "</td></tr>";
+  }).join("") : emptyRow(7, "还没有账号，先在上面的框里导入", "👥");
+
+  document.getElementById("pool-links").innerHTML = links.length ? links.map(function (l) {
+    var url = poolLink(l.token);
+    return "<tr><td class='muted tiny'>" + esc(l.created_at || "—") + "</td>" +
+      "<td><code>" + esc(l.order_id || "—") + "</code></td>" +
+      "<td class='num'>" + (l.account_count == null ? "—" : l.account_count) + "</td>" +
+      "<td class='muted tiny'>" + esc(l.expires_at || "—") + "</td>" +
+      "<td class='muted tiny'>" + esc(l.last_viewed_at || "—") + "</td>" +
+      "<td class='muted tiny' style='max-width:320px'><code style='word-break:break-all'>" + esc(url) + "</code>" +
+      "<button class='link' style='margin-left:6px' onclick=\"copyText('" + esc(url) + "')\">复制</button></td></tr>";
+  }).join("") : emptyRow(6, "还没有发出过账号链接", "🔗");
 }
 
 function messageType(content) {
@@ -2112,6 +2275,7 @@ function renderAll() {
   renderReplies();
   renderOrders();
   renderCards();
+  renderAccountPool();
   renderMessages();
   renderSettings();
 }
@@ -2127,11 +2291,11 @@ async function refresh(manual) {
     var r = await Promise.all([
       api("/api/accounts"), api("/api/status"), api("/api/rules"), api("/api/cards"),
       api("/api/cards/stock"), api("/api/orders?limit=200"), api("/api/messages?limit=100"),
-      api("/api/config"), api("/api/reply-rules")
+      api("/api/config"), api("/api/reply-rules"), api("/api/account-pool")
     ]);
     S.accounts = r[0]; S.status = r[1]; S.rules = r[2]; S.cards = r[3];
     S.stock = r[4]; S.orders = r[5]; S.messages = r[6]; S.cfg = r[7];
-    S.replyRules = r[8];
+    S.replyRules = r[8]; S.pool = r[9];
     renderAll();
     var d = new Date();
     document.getElementById("sync").textContent = "更新于 " + pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());

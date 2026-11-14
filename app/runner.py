@@ -1298,9 +1298,7 @@ class AccountWorker:
             return await self._deliver_once(msg, decision)
         if order_key in self._inflight:
             logger.info("[%s] 订单 %s 正在发货中，跳过这次重复触发", self.name, order_key)
-            if decision.card_id is not None:
-                # 决策阶段已经从卡密池里锁了一张，这次不发就得还回去
-                await self.db.release_card(decision.card_id)
+            await self._release_leased_card(decision)
             return False
         self._inflight.add(order_key)
         try:
@@ -1339,6 +1337,29 @@ class AccountWorker:
         if card_ids:
             logger.warning("[%s] 卡密 %s 未发出，已退回库存", self.name, card_ids)
 
+        token = getattr(decision, "account_token", None)
+        if token:
+            try:
+                restored = await self.db.release_account_link(token)
+                logger.warning("[%s] 账号链接 %s 未发出，%s 个账号已退回池子", self.name, token, restored)
+            except Exception as exc:
+                logger.error("[%s] 账号链接 %s 回滚失败，需人工清理：%s", self.name, token, exc)
+            finally:
+                decision.account_token = None
+
+    async def _release_account_token(self, decision: Any, token: str) -> str:
+        """发货失败时立刻作废链接并退回账号，返回写进订单详情的说明。"""
+        if not token:
+            return ""
+        try:
+            restored = await self.db.release_account_link(token)
+        except Exception as exc:
+            logger.error("[%s] 账号链接 %s 回滚失败，需人工清理：%s", self.name, token, exc)
+            return "；账号链接作废失败，需人工清理：" + str(exc)
+        decision.account_token = None
+        logger.warning("[%s] 账号链接 %s 已作废，%s 个账号已退回池子", self.name, token, restored)
+        return f"；账号链接已作废，{restored} 个账号已退回池子"
+
     async def _deliver_once_inner(self, msg: IncomingMessage, decision: Any) -> bool:
         """真正的发货动作：上游模式先建卡密，再发消息 + 可选确认发货。
 
@@ -1361,6 +1382,7 @@ class AccountWorker:
         software_id = str(rule.get("software_id") or "")
         provisioned: list[Provisioned] = []
         invites: list[MiniDailyInvite] = []
+        account_token = getattr(decision, "account_token", None)
 
         # DRY-RUN 必须在最前面拦住：上游/二维码都会产生真实外部资源，不能试跑
         if settings.dry_run:
@@ -1370,6 +1392,9 @@ class AccountWorker:
             elif decision.needs_invite:
                 logger.warning("[%s][DRY-RUN] 本应生成 MiniDaily 入池二维码（%s 天）→ 发给 %s",
                                self.name, days if days is not None else rule.get("fixed_days"), msg.sender_name)
+            elif decision.needs_accounts:
+                logger.warning("[%s][DRY-RUN] 本应从账号池取 %s 个账号 → 生成专属链接 → 发给 %s",
+                               self.name, quantity, msg.sender_name)
             else:
                 logger.warning("[%s][DRY-RUN] 本应发货：%s", self.name, _preview(content))
             return False
@@ -1390,6 +1415,18 @@ class AccountWorker:
             invites, amount_cny, days, content = prepared_invite
             quantity = len(invites) or quantity
             card_code = "\n".join(item.token for item in invites)
+        elif decision.needs_accounts:
+            prepared_accounts = await self._prepare_accounts(msg, rule)
+            if prepared_accounts is None:
+                return False
+            allocation, amount_cny, days, content = prepared_accounts
+            account_token = allocation.token
+            decision.account_token = allocation.token
+            decision.card_code = f"{settings.account_link_base}/a/{allocation.token}"
+            decision.days = days
+            decision.amount_cny = amount_cny
+            quantity = len(allocation.accounts) or quantity
+            card_code = decision.card_code
 
         # 发送前先原子认领订单：IM 推送和订单轮询可能同时走到这里，
         # 只靠进程内 _inflight 不够。认领失败说明已发出或另一条路径正在发，
@@ -1444,6 +1481,7 @@ class AccountWorker:
                         failure_detail += "；卡密已删除"
                 for item in invites:
                     failure_detail += "；MiniDaily 链接：" + item.url
+                failure_detail += await self._release_account_token(decision, account_token)
                 await self.db.record_order(
                     account_id=self.account_id, order_id=msg.order_id, item_id=msg.item_id,
                     buyer_id=msg.sender_id, buyer_name=msg.sender_name, rule_id=rule.get("id"),
@@ -1467,6 +1505,7 @@ class AccountWorker:
                     card_code = item.card_code
             for item in invites:
                 detail += "；MiniDaily 链接：" + item.url
+            detail += await self._release_account_token(decision, account_token)
             await self.db.record_order(
                 account_id=self.account_id, order_id=msg.order_id, item_id=msg.item_id,
                 buyer_id=msg.sender_id, buyer_name=msg.sender_name, rule_id=rule.get("id"),
@@ -1476,7 +1515,17 @@ class AccountWorker:
             )
             return False
 
+        # 消息已经真实发出：链接必须留在池外，后面即使写库/记日志抛异常，
+        # 也不能让 _release_leased_card 把买家已拿到的账号收回。
+        decision.account_token = None
         record_detail = confirm_note
+        if account_token:
+            record_detail = (
+                "账号池链接：" + str(card_code) + "；" + str(quantity)
+                + " 个账号；" + str(days) + " 天后自动删除"
+            )
+            if confirm_note:
+                record_detail += "；" + confirm_note
         if invites:
             record_detail = "MiniDaily 二维码：" + "；".join(item.url for item in invites) + (
                 "（" + str(days) + " 天/张，10 分钟内有效）"
@@ -1499,6 +1548,9 @@ class AccountWorker:
         if invites:
             logger.info("[%s] 已向 %s 发送 %s 个 MiniDaily 入池链接（规则：%s，%s 天/张）",
                         self.name, msg.sender_name, len(invites), rule.get("name"), days)
+        elif account_token:
+            logger.info("[%s] 已向 %s 发送账号池链接（规则：%s，%s 个账号，%s 天有效）",
+                        self.name, msg.sender_name, rule.get("name"), quantity, days)
         else:
             logger.info("[%s] 已向 %s 发货（规则：%s，%s 元 → %s 天/张 × %s 张，卡密 %s）",
                         self.name, msg.sender_name, rule.get("name"), amount_cny,
@@ -1617,6 +1669,7 @@ class AccountWorker:
             card=urls,
             qr_url=urls,
             days=days,
+            quantity=quantity,
         )
         if not content.strip():
             content = (
@@ -1626,9 +1679,116 @@ class AccountWorker:
             )
             content = render(
                 content, buyer_name=msg.sender_name, order_id=msg.order_id,
-                qr_url=urls, days=days,
+                qr_url=urls, days=days, quantity=quantity,
             )
         return invites, amount_cny, days, content
+
+    async def _prepare_accounts(
+        self, msg: IncomingMessage, rule: dict[str, Any]
+    ) -> tuple[Any, float | None, int, str] | None:
+        """账号池模式：按件数原子锁定账号，生成一个专属链接并渲染文案。"""
+        if not msg.order_id:
+            logger.error("[%s] 账号池模式需要订单号，但这条消息里没有", self.name)
+            await self._record_failure(msg, rule, "缺少订单号", status="account_failed")
+            return None
+
+        quantity = max(1, int(msg.quantity or 1))
+        amount_cny = msg.amount_cny_hint
+        order = await self._find_order_cached(msg.order_id)
+        if order is not None:
+            await self._name_from_order(msg, order)
+            quantity = max(quantity, _quantity_from_order(order))
+            msg.quantity = quantity
+            if amount_cny is None:
+                try:
+                    amount_cny = pick_amount(order, settings.order_amount_unit).cny
+                except AmountError:
+                    pass
+        else:
+            # 订单缓存里没有也不阻断：订单轮询/IM 推送已经验证过订单，
+            # 这里只是尽量把件数和金额补准。
+            logger.warning("[%s] 账号池模式查不到订单 %s 缓存，按消息里的件数 %s 处理",
+                           self.name, msg.order_id, quantity)
+
+        if quantity > max(1, int(settings.max_order_quantity)):
+            await self._record_failure(
+                msg, rule, f"订单数量 {quantity} 超过上限 {settings.max_order_quantity}",
+                amount_cny=amount_cny, status="account_failed",
+            )
+            return None
+
+        item_id = msg.item_id or str(rule.get("item_id") or "*")
+        try:
+            allocation = await self.db.allocate_accounts(
+                item_id=item_id,
+                order_id=msg.order_id,
+                buyer_id=msg.sender_id,
+                count=quantity,
+                ttl_days=settings.account_link_ttl_days,
+            )
+        except Exception as exc:
+            logger.exception("[%s] 账号池分配失败：%s", self.name, exc)
+            await self._record_failure(
+                msg, rule, "账号池分配失败：" + str(exc),
+                amount_cny=amount_cny, status="account_failed",
+            )
+            return None
+        if allocation is None:
+            logger.error("[%s] 账号池库存不足（商品 %s，需要 %s 个）",
+                         self.name, item_id, quantity)
+            await self._record_failure(
+                msg, rule, f"账号池库存不足（需要 {quantity} 个）",
+                amount_cny=amount_cny, status="account_failed",
+            )
+            return None
+
+        days = max(1, int(settings.account_link_ttl_days))
+        link = f"{settings.account_link_base}/a/{allocation.token}"
+        try:
+            content = render(
+                rule["content"],
+                buyer_name=msg.sender_name,
+                item_id=msg.item_id,
+                order_id=msg.order_id,
+                card=link,
+                link=link,
+                amount_cny=amount_cny,
+                days=days,
+                quantity=quantity,
+            )
+            if not content.strip():
+                content = (
+                    "你好 {buyer}，这是你的专属账号链接：\n\n{link}\n\n"
+                    "共 {quantity} 个账号，链接 {days} 天内有效。"
+                    "打开后可逐个查看账号、密码、注册时间和凭证，也可下载原始 JSON。"
+                )
+                content = render(
+                    content,
+                    buyer_name=msg.sender_name,
+                    item_id=msg.item_id,
+                    order_id=msg.order_id,
+                    card=link,
+                    link=link,
+                    amount_cny=amount_cny,
+                    days=days,
+                    quantity=quantity,
+                )
+        except Exception as exc:
+            logger.exception("[%s] 账号池文案渲染失败：%s", self.name, exc)
+            await self.db.release_account_link(allocation.token)
+            await self._record_failure(
+                msg, rule, "账号池文案渲染失败：" + str(exc),
+                amount_cny=amount_cny, duration_days=days, status="account_failed",
+            )
+            return None
+        if not content.strip():
+            await self.db.release_account_link(allocation.token)
+            await self._record_failure(
+                msg, rule, "发货内容为空", amount_cny=amount_cny,
+                duration_days=days, status="account_failed",
+            )
+            return None
+        return allocation, amount_cny, days, content
 
     async def _provision_card_with_retry(
         self, software_id: str, days: int, label: str, *, username: str
@@ -1800,6 +1960,7 @@ class AccountWorker:
             card="\n".join(item.card_code for item in provisioned),
             amount_cny=amount_cny,
             days=days,
+            quantity=quantity,
         )
         return provisioned, amount_cny, days, content
 
