@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
+from io import StringIO
 from typing import Any
 
 #: 单次导入上限，避免一个超大文件把进程内存打满
@@ -203,6 +205,30 @@ def _from_text_line(line: str, index: int) -> dict[str, Any]:
     return _normalize_account(obj, index)
 
 
+def _iter_line_candidates(text: str, errors: list[str]) -> Iterator[Any]:
+    """逐行解析 JSONL/文本，不把所有候选账号同时留在内存中。"""
+    for line_no, line in enumerate(StringIO(text), start=1):
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("{"):
+            try:
+                yield json.loads(line)
+            except json.JSONDecodeError as exc:
+                errors.append(f"第 {line_no} 行 JSON 解析失败：{exc.msg}")
+            continue
+        if line.startswith("#") or line.startswith("//"):
+            continue
+        # 跳过表头
+        lowered = line.lower()
+        if lowered.startswith(("uin----password", "账号----密码", "account----password")):
+            continue
+        try:
+            yield _from_text_line(line, line_no)
+        except ValueError as exc:
+            errors.append(f"第 {line_no} 行：{exc}")
+
+
 def parse_accounts(raw_text: str, filename: str = "") -> ParsedAccounts:
     """解析账号文件内容。
 
@@ -215,38 +241,22 @@ def parse_accounts(raw_text: str, filename: str = "") -> ParsedAccounts:
         result.errors.append("文件为空")
         return result
 
-    candidates: list[Any] = []
-    json_items, json_error = _parse_json_text(text)
+    line_errors: list[str] = []
+    json_items, _ = _parse_json_text(text)
     if json_items is not None:
-        candidates = json_items
+        # shortcut: JSON arrays still use json.loads; stream them if they become the memory bottleneck.
+        candidates: list[Any] | Iterator[Any] = json_items
     else:
-        # JSONL：逐行 JSON；纯文本：逐行拆分
-        for line_no, line in enumerate(text.splitlines(), start=1):
-            line = line.strip()
-            if not line:
-                continue
-            if line.startswith("{"):
-                try:
-                    candidates.append(json.loads(line))
-                except json.JSONDecodeError as exc:
-                    result.errors.append(f"第 {line_no} 行 JSON 解析失败：{exc.msg}")
-                continue
-            if line.startswith("#") or line.startswith("//"):
-                continue
-            # 跳过表头
-            lowered = line.lower()
-            if lowered.startswith(("uin----password", "账号----密码", "account----password")):
-                continue
-            try:
-                candidates.append(_from_text_line(line, line_no))
-            except ValueError as exc:
-                result.errors.append(f"第 {line_no} 行：{exc}")
+        candidates = _iter_line_candidates(text, line_errors)
 
     seen: set[str] = set()
+    limit_reported = False
     for index, raw in enumerate(candidates, start=1):
         if len(result.accounts) >= MAX_ACCOUNTS:
-            result.errors.append(f"超过单次导入上限 {MAX_ACCOUNTS} 条，后面的已忽略")
-            break
+            if not limit_reported:
+                result.errors.append(f"超过单次导入上限 {MAX_ACCOUNTS} 条，后面的已忽略")
+                limit_reported = True
+            continue
         if not isinstance(raw, dict):
             result.errors.append(f"第 {index} 条：不是 JSON 对象")
             continue
@@ -261,6 +271,8 @@ def parse_accounts(raw_text: str, filename: str = "") -> ParsedAccounts:
             continue
         seen.add(uin)
         result.accounts.append(account)
+
+    result.errors[:0] = line_errors
 
     if not result.accounts and not result.errors:
         result.errors.append(f"{filename or '文件'} 里没有可导入的账号")

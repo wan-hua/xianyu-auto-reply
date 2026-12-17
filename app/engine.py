@@ -80,8 +80,9 @@ def pick_rule(rules: list[dict[str, Any]], item_id: str | None) -> dict[str, Any
 def render(template: str, *, buyer_name: str = "", item_id: str | None = None,
            order_id: str | None = None, card: str = "",
            amount_cny: float | None = None, days: int | None = None,
-           qr_url: str = "", link: str = "", quantity: int = 1) -> str:
-    """渲染发货文案，支持 {buyer} {item_id} {order_id} {card} {qr_url} {link} {date} {amount} {days} {quantity}。
+           qr_url: str = "", link: str = "", quantity: int = 1,
+           star: int | None = None) -> str:
+    """渲染发货文案，支持 {buyer} {item_id} {order_id} {card} {qr_url} {link} {date} {amount} {days} {star} {quantity}。
 
     旧模板里的 {quota} 保留为 {days} 的别名，避免升级后老文案里的占位符变成空。
     """
@@ -97,6 +98,8 @@ def render(template: str, *, buyer_name: str = "", item_id: str | None = None,
         "amount": "" if amount_cny is None else f"{amount_cny:.2f}",
         # 0 天在 2018K 约定为永久卡；文案里直接显示「永久」，不显示 0
         "days": "" if days is None else ("永久" if int(days) == 0 else str(int(days))),
+        # 吧唧星级：0 是「不限」，其余显示 n★
+        "star": "" if star is None else ("不限" if int(star) == 0 else str(int(star)) + "★"),
     }
     values["quota"] = values["days"]
     out = template or ""
@@ -132,16 +135,20 @@ def parse_price_tiers(raw: Any) -> list[dict[str, Any]]:
             price = float(item.get("price"))
             days = int(float(item.get("days")))
             accounts = int(float(item.get("accounts") or 0))
+            star = int(float(item.get("star") or 0))
         except (TypeError, ValueError):
             continue
         if price < 0 or days < 0 or accounts < 0:
             continue
+        if star < 0 or star > 5:
+            star = 0
         tiers.append({
             "sku_id": str(item.get("sku_id") or ""),
             "label": str(item.get("label") or "规格"),
             "price": round(price, 2),
             "days": days,
             "accounts": accounts,
+            "star": star,
         })
     return tiers
 
@@ -219,7 +226,7 @@ class DeliveryEngine:
         if rule is None:
             return Decision("skip", "没有命中发货规则")
 
-        if rule["mode"] == "upstream":
+        if rule["mode"] in ("upstream", "xxgkami"):
             return Decision("provision", reason="订单触发，命中上游规则 " + str(rule["name"]), rule=rule,
                             quantity=max(1, int(msg.quantity or 1)),
                             auto_confirm=bool(rule["auto_confirm"]))
@@ -271,7 +278,7 @@ class DeliveryEngine:
             logger.info("商品 %s（订单 %s）没有命中发货规则", msg.item_id, msg.order_id)
             return Decision("skip", "没有命中发货规则")
 
-        if rule["mode"] == "upstream":
+        if rule["mode"] in ("upstream", "xxgkami"):
             # 上游模式要查订单金额，网络动作交给 runner，这里只判定「可以走了」
             return Decision("provision", reason="命中上游规则 " + str(rule["name"]), rule=rule,
                             quantity=max(1, int(msg.quantity or 1)),

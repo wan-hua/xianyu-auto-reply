@@ -26,7 +26,7 @@ from .codec import (
     sync_payloads_detailed,
     unread_sync_chat_id,
 )
-from .config import k2018_ready, settings, social_any_enabled
+from .config import k2018_ready, settings, social_any_enabled, xxgkami_ready
 from .db import Database
 from .engine import (
     AUTH_BLOCKED_REASON,
@@ -40,6 +40,7 @@ from .minidaily import MiniDailyClient, MiniDailyError, MiniDailyInvite
 from .money import AmountError, amount_from_order_item, pick_amount
 from .social import SocialAutomation, social_event
 from .upstream import Provisioned, Provisioner, UpstreamError, build_card_label
+from .xxgkami import XXGKamiOutcomeUnknown, XXGKamiProvisioner
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +102,49 @@ def _pick_tier_for_order(
     return pick_price_tier(tiers, amount_cny)
 
 
+def _pick_gift_tier(
+    tiers: list[dict[str, Any]], order: dict[str, Any] | None, amount_cny: float
+) -> dict[str, Any] | None:
+    """吧唧优先按已购规格匹配；没有规格时只接受唯一的价格候选。"""
+    order = order or {}
+    sources = [order] + [
+        order[key] for key in ("commonData", "itemVO", "item")
+        if isinstance(order.get(key), dict)
+    ]
+    sku_ids = {
+        str(source[key]).strip()
+        for source in sources for key in ("skuId", "sku_id")
+        if source.get(key) is not None and str(source[key]).strip()
+    }
+    label = "".join(_order_spec_label(order).split()).lower()
+    labels = [
+        tier for tier in tiers
+        if label and "".join(str(tier.get("label") or "").split()).lower() == label
+    ]
+    if sku_ids:
+        if len(sku_ids) != 1:
+            return None
+        matches = [tier for tier in tiers if str(tier.get("sku_id") or "").strip() in sku_ids]
+        if len(matches) != 1 or (labels and matches[0] not in labels):
+            return None
+        return matches[0]
+    if label:
+        return labels[0] if len(labels) == 1 else None
+
+    exact = [tier for tier in tiers if abs(float(tier["price"]) - amount_cny) <= 0.011]
+    if exact:
+        return exact[0] if len(exact) == 1 else None
+    nearest = pick_price_tier(tiers, amount_cny)
+    if nearest is None:
+        return None
+    distance = abs(float(nearest["price"]) - amount_cny)
+    candidates = [
+        tier for tier in tiers
+        if abs(abs(float(tier["price"]) - amount_cny) - distance) < 1e-9
+    ]
+    return nearest if len(candidates) == 1 else None
+
+
 def _tier_accounts(tier: dict[str, Any] | None) -> int:
     """账号池档位每件发多少个账号；accounts 缺失时兼容旧规则用 days。"""
     if not isinstance(tier, dict):
@@ -139,13 +183,15 @@ class AccountWorker:
 
     def __init__(self, db: Database, account: dict[str, Any], engine: DeliveryEngine,
                  provisioner: Provisioner | None = None,
-                 reply_engine: AutoReplyEngine | None = None) -> None:
+                 reply_engine: AutoReplyEngine | None = None,
+                 xxgkami_provisioner: XXGKamiProvisioner | None = None) -> None:
         self.db = db
         self.account = account
         self.account_id = int(account["id"])
         self.name = account["name"]
         self.engine = engine
         self.provisioner = provisioner
+        self.xxgkami_provisioner = xxgkami_provisioner
         #: 商品 / 关键词自动回复。和发货互不干扰，两条路各自独立判断。
         self.reply_engine = reply_engine or AutoReplyEngine(db)
         self.client: XianyuClient | None = None
@@ -1370,11 +1416,31 @@ class AccountWorker:
         try:
             sent = await self._deliver_once_inner(msg, decision)
         except BaseException:
+            if (decision.rule or {}).get("mode") == "xxgkami":
+                await self._mark_xxgkami_interrupted(msg)
             await self._release_leased_card(decision)
             raise
         if not sent:
             await self._release_leased_card(decision)
         return sent
+
+    async def _mark_xxgkami_interrupted(self, msg: IncomingMessage) -> None:
+        """中断或发送后落盘失败时保留耐久门禁和已经保存的卡串。"""
+        try:
+            row = await self.db.fetch_one(
+                "SELECT status, detail FROM orders WHERE account_id = ? AND order_id = ?",
+                (self.account_id, msg.order_id),
+            )
+            if row is not None and row["status"] == "xxgkami_provisioning":
+                await self.db.record_order(
+                    account_id=self.account_id, order_id=msg.order_id,
+                    status="xxgkami_unknown",
+                    detail=str(row["detail"] or "")
+                    + "；流程中断，建卡/发送结果未知，禁止自动重试，请人工核对",
+                )
+        except Exception as exc:
+            # 原预占行仍在；数据库故障不能触发第二次 create。
+            logger.error("[%s] 小小怪中断状态记录失败，保留原预占：%s", self.name, exc)
 
     async def _release_leased_card(self, decision: Any) -> None:
         """把决策阶段锁住的卡密全部放回库存（没锁卡就是空操作）。"""
@@ -1424,6 +1490,9 @@ class AccountWorker:
         # 已经发出去了，事后再改也追不回来。
         await self._name_from_cached_order(msg)
 
+        is_xxgkami = rule.get("mode") == "xxgkami"
+        # 热切换只影响后续发货；本单创建与补偿始终使用同一个 provider。
+        provisioner = self.xxgkami_provisioner if is_xxgkami else self.provisioner
         card_code = decision.card_code
         amount_cny = decision.amount_cny
         days = decision.days
@@ -1437,11 +1506,17 @@ class AccountWorker:
         # DRY-RUN 必须在最前面拦住：上游/二维码都会产生真实外部资源，不能试跑
         if settings.dry_run:
             if decision.needs_provision:
-                logger.warning("[%s][DRY-RUN] 本应查订单 %s 金额 → 按规则换算天数 → 建 2018K 卡密 → 发给 %s",
-                               self.name, msg.order_id, msg.sender_name)
+                logger.warning("[%s][DRY-RUN] 本应查订单 %s 金额 → 按规则换算天数 → 建 %s 卡密 → 发给 %s",
+                               self.name, msg.order_id, "小小怪" if is_xxgkami else "2018K",
+                               msg.sender_name)
             elif decision.needs_invite:
-                logger.warning("[%s][DRY-RUN] 本应生成 MiniDaily 入池二维码（%s 天）→ 发给 %s",
-                               self.name, days if days is not None else rule.get("fixed_days"), msg.sender_name)
+                if str(rule.get("link_type") or "invite") == "gift":
+                    logger.warning("[%s][DRY-RUN] 本应生成 MiniDaily 吧唧赠送链接（%s★）→ 发给 %s",
+                                   self.name, rule.get("star") or 0, msg.sender_name)
+                else:
+                    logger.warning("[%s][DRY-RUN] 本应生成 MiniDaily 入池链接（%s 天）→ 发给 %s",
+                                   self.name, days if days is not None else rule.get("fixed_days"),
+                                   msg.sender_name)
             elif decision.needs_accounts:
                 logger.warning("[%s][DRY-RUN] 本应从账号池取 %s 个账号 → 生成专属链接 → 发给 %s",
                                self.name, quantity, msg.sender_name)
@@ -1449,9 +1524,9 @@ class AccountWorker:
                 logger.warning("[%s][DRY-RUN] 本应发货：%s", self.name, _preview(content))
             return False
 
-        # ---- 2018K 模式：查订单金额 → 换算天数 → 建卡密
+        # ---- 卡密模式：查订单金额 → 换算天数 → 对应 provider 建卡密
         if decision.needs_provision:
-            prepared = await self._provision(msg, rule)
+            prepared = await self._provision(msg, rule, provisioner=provisioner)
             if prepared is None:
                 return False
             provisioned, amount_cny, days, content = prepared
@@ -1478,35 +1553,35 @@ class AccountWorker:
             quantity = len(allocation.accounts) or quantity
             card_code = decision.card_code
 
-        # 发送前先原子认领订单：IM 推送和订单轮询可能同时走到这里，
-        # 只靠进程内 _inflight 不够。认领失败说明已发出或另一条路径正在发，
-        # 本次必须中止，否则同一次付款可能发两张卡。
-        try:
-            claimed = await self.db.mark_sending(
-                account_id=self.account_id, order_id=msg.order_id, item_id=msg.item_id,
-                buyer_id=msg.sender_id, buyer_name=msg.sender_name, rule_id=rule.get("id"),
-                card_id=decision.card_id, content=content, status="sending",
-                amount_cny=amount_cny, duration_days=days, software_id=software_id,
-                card_code=card_code,
-                quantity=quantity,
-            )
-        except BaseException:
-            for item in provisioned:
-                try:
-                    await self.provisioner.revoke(item)
-                except Exception as exc:
-                    logger.warning("[%s] 认领异常后回滚卡密失败：%s", self.name, exc)
-            raise
+        # 小小怪已在 create 前完成耐久预占并保存卡串；2018K 保持原认领时机。
+        claimed = is_xxgkami
         if not claimed:
-            logger.warning("[%s] 订单 %s 已发出或正在由另一条路径发送，本次跳过",
-                           self.name, msg.order_id)
-            # 上游卡是在认领之前建的；认领失败必须把它们删掉，不能静默留在上游。
-            for item in provisioned:
-                try:
-                    await self.provisioner.revoke(item)
-                except Exception as exc:
-                    logger.warning("[%s] 认领失败后回滚卡密失败：%s", self.name, exc)
-            return False
+            try:
+                claimed = await self.db.mark_sending(
+                    account_id=self.account_id, order_id=msg.order_id, item_id=msg.item_id,
+                    buyer_id=msg.sender_id, buyer_name=msg.sender_name, rule_id=rule.get("id"),
+                    card_id=decision.card_id, content=content, status="sending",
+                    amount_cny=amount_cny, duration_days=days, software_id=software_id,
+                    card_code=card_code,
+                    quantity=quantity,
+                )
+            except BaseException:
+                for item in provisioned:
+                    try:
+                        await provisioner.revoke(item)
+                    except Exception as exc:
+                        logger.warning("[%s] 认领异常后回滚卡密失败：%s", self.name, exc)
+                raise
+            if not claimed:
+                logger.warning("[%s] 订单 %s 已发出或正在由另一条路径发送，本次跳过",
+                               self.name, msg.order_id)
+                # 上游卡是在认领之前建的；认领失败必须把它们删掉，不能静默留在上游。
+                for item in provisioned:
+                    try:
+                        await provisioner.revoke(item)
+                    except Exception as exc:
+                        logger.warning("[%s] 认领失败后回滚卡密失败：%s", self.name, exc)
+                return False
 
         # 自动确认必须在发送卡密之前完成。ORDER_STATUS_ERROR 说明订单当前
         # 状态不允许确认发货，此时发卡密等于白送；只有确认成功（或订单已经
@@ -1525,7 +1600,7 @@ class AccountWorker:
             if not ok and not already_delivered:
                 failure_detail = confirm_note
                 for item in provisioned:
-                    removed, note = await self.provisioner.revoke(item)
+                    removed, note = await provisioner.revoke(item)
                     failure_detail += "；" + note
                     if removed:
                         failure_detail += "；卡密已删除"
@@ -1535,7 +1610,8 @@ class AccountWorker:
                 await self.db.record_order(
                     account_id=self.account_id, order_id=msg.order_id, item_id=msg.item_id,
                     buyer_id=msg.sender_id, buyer_name=msg.sender_name, rule_id=rule.get("id"),
-                    card_id=decision.card_id, content=content, status="confirm_failed",
+                    card_id=decision.card_id, content=content,
+                    status="xxgkami_manual" if is_xxgkami else "confirm_failed",
                     detail=failure_detail, amount_cny=amount_cny, duration_days=days,
                     software_id=software_id, card_code=card_code, quantity=quantity,
                 )
@@ -1546,10 +1622,10 @@ class AccountWorker:
             await self.client.send_text_safe(msg.chat_id, msg.sender_id, content)
         except XianyuError as exc:
             logger.error("[%s] 发货消息发送失败：%s", self.name, exc)
-            detail = str(exc)
+            detail = ("小小怪发送结果未知，禁止自动重试；" if is_xxgkami else "") + str(exc)
             for item in provisioned:
-                # 卡密已经建出来了、消息没发出去：能删就删，不能删就把卡密 ID 留在详情里
-                removed, note = await self.provisioner.revoke(item)
+                # 卡密已经建出来了；补偿交给创建它的 provider，不能跨平台删卡。
+                removed, note = await provisioner.revoke(item)
                 detail += "；" + note
                 if removed:
                     card_code = item.card_code
@@ -1559,7 +1635,8 @@ class AccountWorker:
             await self.db.record_order(
                 account_id=self.account_id, order_id=msg.order_id, item_id=msg.item_id,
                 buyer_id=msg.sender_id, buyer_name=msg.sender_name, rule_id=rule.get("id"),
-                card_id=None, content=content, status="send_failed", detail=detail,
+                card_id=None, content=content,
+                status="xxgkami_unknown" if is_xxgkami else "send_failed", detail=detail,
                 amount_cny=amount_cny, duration_days=days, software_id=software_id,
                 card_code=card_code, quantity=quantity,
             )
@@ -1569,6 +1646,13 @@ class AccountWorker:
         # 也不能让 _release_leased_card 把买家已拿到的账号收回。
         decision.account_token = None
         record_detail = confirm_note
+        if is_xxgkami:
+            # 固定 provider 前缀同时保护最终记录，避免迟到的旧决策将它降级。
+            record_detail = "小小怪卡密；本地对账标签：" + build_card_label(
+                msg.sender_name or "买家", msg.order_id
+            )
+            if confirm_note:
+                record_detail += "；" + confirm_note
         if account_token:
             record_detail = (
                 "账号池链接：" + str(card_code) + "；" + str(quantity)
@@ -1577,9 +1661,15 @@ class AccountWorker:
             if confirm_note:
                 record_detail += "；" + confirm_note
         if invites:
-            record_detail = "MiniDaily 二维码：" + "；".join(item.url for item in invites) + (
-                "（" + str(days) + " 天/张，10 分钟内有效）"
-            )
+            if str(rule.get("link_type") or "invite") == "gift":
+                star_now = int(invites[0].star if invites else 0)
+                record_detail = "MiniDaily 专属链接（吧唧赠送）：" + "；".join(
+                    item.url for item in invites
+                ) + "（" + ("不限星级" if star_now == 0 else str(star_now) + "★") + "，24 小时内有效）"
+            else:
+                record_detail = "MiniDaily 专属链接（账号入池）：" + "；".join(
+                    item.url for item in invites
+                ) + "（" + str(days) + " 天/张，30 分钟内有效）"
             if confirm_note:
                 record_detail += "；" + confirm_note
         await self.db.record_order(
@@ -1607,6 +1697,85 @@ class AccountWorker:
                         days, quantity, card_code)
         return True
 
+    async def _resolve_gift_star(
+        self, msg: IncomingMessage, rule: dict[str, Any]
+    ) -> tuple[int, float | None] | None:
+        """算出吧唧赠送星级：固定用规则里的 star，多规格优先按已购规格匹配。"""
+        duration_mode = str(rule.get("duration_mode") or "fixed")
+        if duration_mode != "tiers":
+            star = int(rule.get("star") or 0)
+            if star < 0 or star > 5:
+                await self._record_failure(
+                    msg, rule, "吧唧星级只能是 0~5（0 = 不限）", status="invite_failed",
+                )
+                return None
+            return star, None
+
+        tiers = parse_price_tiers(rule.get("price_tiers"))
+        if not tiers:
+            await self._record_failure(
+                msg, rule, "吧唧赠送规则没有配置规格档位", status="invite_failed",
+            )
+            return None
+
+        quantity = max(1, int(msg.quantity or 1))
+        amount_cny: float | None = msg.amount_cny_hint
+        # 轮询已带原始订单；金额提示不能代替买家实际选择的规格。
+        raw = msg.raw if isinstance(msg.raw, dict) else {}
+        raw_common = raw.get("commonData")
+        order = raw if isinstance(raw_common, dict) and raw_common.get("orderId") else None
+        if order is None:
+            order = await self._find_order_cached(msg.order_id) if msg.order_id else None
+        if amount_cny is None:
+            if order is None:
+                logger.warning("[%s] 吧唧赠送规则查不到订单 %s 金额，%s 秒后重试一次",
+                               self.name, msg.order_id, PROVISION_RETRY_DELAY)
+                await asyncio.sleep(PROVISION_RETRY_DELAY)
+                order = await self._find_order_cached(msg.order_id, fresh=True) if msg.order_id else None
+            await self._name_from_order(msg, order)
+            if order is None:
+                await self._record_failure(
+                    msg, rule, "吧唧赠送规则查不到订单金额", status="invite_failed"
+                )
+                return None
+            try:
+                amount_cny = pick_amount(order, settings.order_amount_unit).cny
+            except AmountError as exc:
+                await self._record_failure(
+                    msg, rule, "吧唧赠送规则金额解析失败：" + str(exc), status="invite_failed"
+                )
+                return None
+
+        if settings.max_order_cny > 0 and amount_cny > settings.max_order_cny:
+            await self._record_failure(
+                msg, rule, "订单金额超上限", amount_cny=amount_cny, status="invite_failed"
+            )
+            return None
+        if quantity > settings.max_order_quantity:
+            await self._record_failure(
+                msg, rule, f"订单数量 {quantity} 超过上限 {settings.max_order_quantity}",
+                amount_cny=amount_cny, status="invite_failed",
+            )
+            return None
+
+        common = order.get("commonData") if isinstance(order, dict) else None
+        selected_id = str(common.get("orderId") or "") if isinstance(common, dict) else ""
+        if order is not None and (not selected_id or selected_id != str(msg.order_id or "")):
+            await self._record_failure(
+                msg, rule, "查单返回的订单号不一致或缺失，停止吧唧发货",
+                amount_cny=amount_cny, status="invite_failed",
+            )
+            return None
+
+        unit_amount = amount_cny / quantity
+        tier = _pick_gift_tier(tiers, order, unit_amount)
+        if tier is None:
+            await self._record_failure(
+                msg, rule, "无法唯一确定吧唧规格：请核对订单 SKU/规格与规则档位（单件 ¥" + str(unit_amount) + "）",
+                amount_cny=amount_cny, status="invite_failed",
+            )
+            return None
+        return int(tier.get("star") or 0), amount_cny
     async def _resolve_invite_terms(
         self, msg: IncomingMessage, rule: dict[str, Any]
     ) -> tuple[float | None, int] | None:
@@ -1690,22 +1859,35 @@ class AccountWorker:
     async def _prepare_invite(
         self, msg: IncomingMessage, rule: dict[str, Any]
     ) -> tuple[list[MiniDailyInvite], float | None, int, str] | None:
-        """按购买件数生成 MiniDailyReward 邀请，并渲染买家要收到的文案。"""
-        terms = await self._resolve_invite_terms(msg, rule)
-        if terms is None:
-            return None
-        amount_cny, days = terms
+        """按购买件数生成 MiniDaily 专属链接（账号入池 / 吧唧赠送）并渲染文案。"""
+        link_type = str(rule.get("link_type") or "invite")
         quantity = max(1, int(msg.quantity or 1))
         label = build_card_label(msg.sender_name or "买家", msg.order_id)
+        amount_cny: float | None = None
+        days = 0
+        star = 0
+        if link_type == "gift":
+            gift_terms = await self._resolve_gift_star(msg, rule)
+            if gift_terms is None:
+                return None
+            star, amount_cny = gift_terms
+        else:
+            terms = await self._resolve_invite_terms(msg, rule)
+            if terms is None:
+                return None
+            amount_cny, days = terms
         invites: list[MiniDailyInvite] = []
         try:
             for _index in range(quantity):
-                invites.append(await MiniDailyClient().create_invite(days, note=label))
+                if link_type == "gift":
+                    invites.append(await MiniDailyClient().create_gift(star, note=label))
+                else:
+                    invites.append(await MiniDailyClient().create_invite(days, note=label))
         except MiniDailyError as exc:
-            logger.error("[%s] MiniDaily 二维码生成失败（已建 %s/%s 个）：%s",
+            logger.error("[%s] MiniDaily 专属链接生成失败（已建 %s/%s 个）：%s",
                          self.name, len(invites), quantity, exc)
             await self._record_failure(
-                msg, rule, "MiniDaily 二维码生成失败：" + str(exc),
+                msg, rule, "MiniDaily 专属链接生成失败：" + str(exc),
                 duration_days=days, status="invite_failed",
             )
             return None
@@ -1720,16 +1902,24 @@ class AccountWorker:
             qr_url=urls,
             days=days,
             quantity=quantity,
+            star=star,
         )
         if not content.strip():
-            content = (
-                "你好 {buyer}，这是你的 MiniDailyReward 入池二维码/链接：\n\n"
-                "{qr_url}\n\n挂载天数：{days} 天\n"
-                "链接 10 分钟内有效，请尽快打开并按页面提示填写迷你号/密码。"
-            )
+            if link_type == "gift":
+                content = (
+                    "你好 {buyer}，这是你的 MiniDaily 吧唧赠送链接：\n\n"
+                    "{qr_url}\n\n星级：{star}\n"
+                    "链接 24 小时内有效，请尽快打开并按页面提示填写迷你号、选择吧唧。"
+                )
+            else:
+                content = (
+                    "你好 {buyer}，这是你的 MiniDaily 账号入池链接：\n\n"
+                    "{qr_url}\n\n挂载天数：{days} 天\n"
+                    "链接 30 分钟内有效，请尽快打开并按页面提示填写迷你号/密码。"
+                )
             content = render(
                 content, buyer_name=msg.sender_name, order_id=msg.order_id,
-                qr_url=urls, days=days, quantity=quantity,
+                qr_url=urls, days=days, quantity=quantity, star=star,
             )
         return invites, amount_cny, days, content
 
@@ -1863,15 +2053,17 @@ class AccountWorker:
         return allocation, amount_cny, days, content
 
     async def _provision_card_with_retry(
-        self, software_id: str, days: int, label: str, *, username: str
+        self, software_id: str, days: int, label: str, *, username: str,
+        provisioner: Provisioner | None = None,
     ) -> Provisioned:
         """建卡失败后最多重试一次，间隔 10 秒。
 
         配置错误/实例不存在这类确定性错误不重试，避免无意义的重复请求。
         """
-        assert self.provisioner is not None
+        provisioner = provisioner if provisioner is not None else self.provisioner
+        assert provisioner is not None
         try:
-            return await self.provisioner.provision(
+            return await provisioner.provision(
                 software_id, days, label, username=username
             )
         except UpstreamError as exc:
@@ -1883,28 +2075,33 @@ class AccountWorker:
             logger.warning("[%s] 2018K 建卡失败，%s 秒后重试一次：%s",
                            self.name, PROVISION_RETRY_DELAY, exc)
             await asyncio.sleep(PROVISION_RETRY_DELAY)
-            return await self.provisioner.provision(
+            return await provisioner.provision(
                 software_id, days, label, username=username
             )
 
     async def _provision(
-        self, msg: IncomingMessage, rule: dict[str, Any]
+        self, msg: IncomingMessage, rule: dict[str, Any], *,
+        provisioner: Provisioner | XXGKamiProvisioner | None = None,
     ) -> tuple[list[Provisioned], float | None, int, str] | None:
-        """2018K 模式的实际动作，返回 (卡密列表, 金额, 天数, 发货文案)。"""
-        if self.provisioner is None:
-            logger.error("[%s] 规则是 2018K 模式，但没有配置 XY_2018K_OPENID / 实例", self.name)
-            await self._record_failure(msg, rule, "2018K 未配置")
+        """按共同规则解析金额/天数，交给本单捕获的 provider 创建卡密。"""
+        is_xxgkami = rule.get("mode") == "xxgkami"
+        provider_name = "小小怪" if is_xxgkami else "2018K"
+        if provisioner is None:
+            provisioner = self.xxgkami_provisioner if is_xxgkami else self.provisioner
+        if provisioner is None:
+            logger.error("[%s] 规则是 %s 模式，但没有配置实例/密钥", self.name, provider_name)
+            await self._record_failure(msg, rule, provider_name + " 未配置")
             return None
         if not msg.order_id:
-            logger.error("[%s] 2018K 模式需要订单号，但这条消息里没有", self.name)
+            logger.error("[%s] %s 模式需要订单号，但这条消息里没有", self.name, provider_name)
             await self._record_failure(msg, rule, "缺少订单号")
             return None
 
         assert self.client is not None
         software_id = str(rule.get("software_id") or "").strip()
         if not software_id:
-            logger.error("[%s] 规则「%s」没有选择 2018K 实例", self.name, rule.get("name"))
-            await self._record_failure(msg, rule, "规则未选择 2018K 实例")
+            logger.error("[%s] 规则「%s」没有选择 %s 实例", self.name, rule.get("name"), provider_name)
+            await self._record_failure(msg, rule, "规则未选择 " + provider_name + " 实例")
             return None
 
         duration_mode = str(rule.get("duration_mode") or "fixed")
@@ -2003,19 +2200,31 @@ class AccountWorker:
                 await self._record_failure(msg, rule, "换算天数为 0", amount_cny=amount_cny)
                 return None
 
+        if is_xxgkami and not 0 <= days <= 365:
+            await self._record_failure(
+                msg, rule, "小小怪天数必须为 0（永久）或 1..365",
+                amount_cny=amount_cny, duration_days=days, software_id=software_id,
+            )
+            return None
+
         label = build_card_label(msg.sender_name or "买家", msg.order_id)
+        if is_xxgkami:
+            return await self._provision_xxgkami_once(
+                msg, rule, provisioner, software_id, days, label, amount_cny, quantity
+            )
         provisioned: list[Provisioned] = []
         try:
             for _index in range(quantity):
                 provisioned.append(await self._provision_card_with_retry(
-                    software_id, days, label, username=msg.sender_name or "买家"
+                    software_id, days, label, username=msg.sender_name or "买家",
+                    provisioner=provisioner,
                 ))
         except UpstreamError as exc:
             logger.error("[%s] 2018K 建卡密失败（已建 %s/%s 张）：%s",
                          self.name, len(provisioned), quantity, exc)
             for item in provisioned:
                 try:
-                    await self.provisioner.revoke(item)
+                    await provisioner.revoke(item)
                 except Exception as revoke_exc:  # 删卡失败只记日志，详情里仍有卡密
                     logger.warning("[%s] 回滚已建卡密失败：%s", self.name, revoke_exc)
             await self._record_failure(
@@ -2034,6 +2243,78 @@ class AccountWorker:
             days=days,
             quantity=quantity,
         )
+        return provisioned, amount_cny, days, content
+
+    async def _provision_xxgkami_once(
+        self, msg: IncomingMessage, rule: dict[str, Any], provisioner: XXGKamiProvisioner,
+        software_id: str, days: int, label: str, amount_cny: float | None, quantity: int,
+    ) -> tuple[list[Provisioned], float | None, int, str] | None:
+        """耐久预占先于 create；每张结果先落盘，不自动重试非幂等请求。"""
+        claimed = await self.db.mark_sending(
+            claim_status="xxgkami_provisioning",
+            account_id=self.account_id, order_id=msg.order_id, item_id=msg.item_id,
+            buyer_id=msg.sender_id, buyer_name=msg.sender_name, rule_id=rule.get("id"),
+            card_id=None, card_code="", content="", amount_cny=amount_cny,
+            duration_days=days, software_id=software_id, quantity=quantity,
+            detail="小小怪建卡预占；本地对账标签：" + label
+            + "；中断后建卡结果未知，禁止自动重试，请人工核对",
+        )
+        if not claimed:
+            logger.warning("[%s] 订单 %s 已预占或已发出，小小怪不重复建卡", self.name, msg.order_id)
+            return None
+
+        provisioned: list[Provisioned] = []
+        content = ""
+
+        async def save(status: str, detail: str) -> None:
+            await self.db.record_order(
+                account_id=self.account_id, order_id=msg.order_id, item_id=msg.item_id,
+                buyer_id=msg.sender_id, buyer_name=msg.sender_name, rule_id=rule.get("id"),
+                card_id=None, card_code="\n".join(item.card_code for item in provisioned),
+                content=content, amount_cny=amount_cny, duration_days=days,
+                software_id=software_id, quantity=quantity, status=status,
+                detail=detail + "；本地对账标签：" + label,
+            )
+
+        try:
+            for _index in range(quantity):
+                # 这里只请求一次。超时/坏响应必须人工核对，不能重放 create。
+                item = await provisioner.provision(
+                    software_id, days, label, username=msg.sender_name or "买家"
+                )
+                provisioned.append(item)
+                await save(
+                    "xxgkami_provisioning",
+                    f"小小怪已建 {len(provisioned)}/{quantity} 张；卡串已保存；"
+                    "流程中断后建卡/发送结果未知，禁止自动重试，请人工核对",
+                )
+            content = render(
+                rule["content"], buyer_name=msg.sender_name, item_id=msg.item_id,
+                order_id=msg.order_id, card="\n".join(item.card_code for item in provisioned),
+                amount_cny=amount_cny, days=days, quantity=quantity,
+            )
+            if not content.strip():
+                raise UpstreamError("发货内容为空")
+            await save(
+                "xxgkami_provisioning",
+                "小小怪卡密及文案已保存；中断后发送结果未知，禁止自动重试，请人工核对",
+            )
+        except BaseException as exc:
+            unknown = isinstance(exc, XXGKamiOutcomeUnknown) or not isinstance(exc, UpstreamError)
+            detail = ("小小怪建卡/记录结果未知：" if unknown else "小小怪建卡失败：") + str(exc)
+            detail += f"；已知卡密 {len(provisioned)}/{quantity} 张；禁止自动重试，待人工核对处理"
+            # 公开接口不支持删卡；已知卡串必须留在订单里供人工对账/补发。
+            try:
+                await save("xxgkami_unknown" if unknown else "xxgkami_manual", detail)
+            except Exception as save_exc:
+                logger.error(
+                    "[%s] 小小怪结果落盘失败，保留原预占；已知卡密 %s；%s",
+                    self.name, "\n".join(item.card_code for item in provisioned), save_exc,
+                )
+            if not isinstance(exc, Exception):
+                raise
+            logger.error("[%s] 订单 %s %s", self.name, msg.order_id, detail)
+            return None
         return provisioned, amount_cny, days, content
 
     async def _record_blocked(self, msg: IncomingMessage, reason: str) -> None:
@@ -2081,12 +2362,17 @@ class AccountWorker:
 class WorkerManager:
     """管理所有账号的 Worker 生命周期。"""
 
-    def __init__(self, db: Database, provisioner: Provisioner | None = None) -> None:
+    def __init__(self, db: Database, provisioner: Provisioner | None = None,
+                 xxgkami_provisioner: XXGKamiProvisioner | None = None) -> None:
         self.db = db
         self.engine = DeliveryEngine(db, cooldown=settings.delivery_cooldown)
         self.reply_engine = AutoReplyEngine(db)
         #: 上游联动（2018K）。没配置就是 None，规则选了 2018K 模式会明确报错。
         self.provisioner = provisioner if provisioner is not None else (Provisioner() if k2018_ready() else None)
+        self.xxgkami_provisioner = (
+            xxgkami_provisioner if xxgkami_provisioner is not None
+            else (XXGKamiProvisioner() if xxgkami_ready() else None)
+        )
         self.workers: dict[int, AccountWorker] = {}
         #: 后台一次性任务（上游预热等），留引用防止被 GC
         self._bg_tasks: set[asyncio.Task[Any]] = set()
@@ -2104,7 +2390,7 @@ class WorkerManager:
             worker = self.workers.get(account_id)
             if worker is None:
                 worker = AccountWorker(self.db, account, self.engine, self.provisioner,
-                                       self.reply_engine)
+                                       self.reply_engine, self.xxgkami_provisioner)
                 self.workers[account_id] = worker
                 worker.start()
             else:
@@ -2126,6 +2412,11 @@ class WorkerManager:
                 # 留个引用，否则任务对象可能被 GC，异常也没人收
                 self._bg_tasks.add(task)
                 task.add_done_callback(self._bg_tasks.discard)
+
+        if self.xxgkami_provisioner is not None and not settings.dry_run:
+            task = asyncio.create_task(self.xxgkami_provisioner.warmup(), name="xxgkami-warmup")
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
 
     def k2018_health(self) -> dict[str, Any]:
         """给后台用的 2018K 最近连接状态；没配置时明确返回未配置。"""
@@ -2179,6 +2470,39 @@ class WorkerManager:
                 except Exception as exc:  # pragma: no cover - 关闭旧连接不影响新配置
                     logger.warning("关闭旧 2018K 连接失败：%s", exc)
 
+    def xxgkami_health(self) -> dict[str, Any]:
+        """小小怪最近一次只读检测结果。"""
+        if self.xxgkami_provisioner is None:
+            return {
+                "ok": False, "error": "小小怪卡密未配置", "checked_at": 0.0,
+                "instances": [], "admin_ok": None, "admin_error": "",
+            }
+        return self.xxgkami_provisioner.health()
+
+    async def check_xxgkami_health(self) -> dict[str, Any]:
+        provisioner = self.xxgkami_provisioner
+        if provisioner is not None:
+            try:
+                await provisioner.warmup(quiet=True, check_admin=False)
+            except Exception as exc:
+                logger.warning("小小怪手动检测异常：%s", exc)
+        return self.xxgkami_health()
+
+    async def reload_xxgkami(self) -> None:
+        """设置变更只切换新发货引用，本单仍绑定原 provider。"""
+        old = self.xxgkami_provisioner
+        new = XXGKamiProvisioner() if xxgkami_ready() else None
+        self.xxgkami_provisioner = new
+        for worker in self.workers.values():
+            worker.xxgkami_provisioner = new
+        if new is not None and not settings.dry_run:
+            await new.warmup()
+        if old is not None and old is not new:
+            try:
+                await old.close()
+            except Exception as exc:
+                logger.warning("关闭旧小小怪连接失败：%s", exc)
+
     async def stop_all(self) -> None:
         await asyncio.gather(*(w.stop() for w in self.workers.values()), return_exceptions=True)
         self.workers.clear()
@@ -2190,6 +2514,11 @@ class WorkerManager:
                     await close()
                 except Exception as exc:
                     logger.warning("关闭上游连接失败：%s", exc)
+        if self.xxgkami_provisioner is not None:
+            try:
+                await self.xxgkami_provisioner.close()
+            except Exception as exc:
+                logger.warning("关闭小小怪连接失败：%s", exc)
 
     def status(self) -> list[dict[str, Any]]:
         return [

@@ -298,6 +298,7 @@ select.in{appearance:none;background-image:linear-gradient(45deg,transparent 50%
     </nav>
     <div class="side-foot">
       <div class="side-row" id="side-accounts"><span class="dot"></span><span>闲鱼检测中…</span></div>
+      <div class="side-row" id="side-xxgkami"><span class="dot"></span><span>小小怪 未检测</span></div>
       <div class="side-row" id="side-upstream"><span class="dot"></span><span>2018K 未检测</span></div>
       <div class="side-row" id="side-mode"><span class="dot ok"></span><span>正式发货</span></div>
     </div>
@@ -462,6 +463,36 @@ select.in{appearance:none;background-image:linear-gradient(45deg,transparent 50%
       <section class="view" id="view-settings">
         <div id="settings-banner" style="margin-bottom:16px"></div>
 
+        <div class="card" style="margin-bottom:16px">
+          <div class="card-h">
+            <div><h2>小小怪卡密接入配置</h2>
+              <p class="sub">每个实例单独配置 API 密钥；发货规则选择「小小怪卡密」后生效</p></div>
+          </div>
+          <div class="card-b">
+            <label class="field"><span class="lbl">接入地址</span>
+              <input class="in" id="xxgkami-base" placeholder="https://kami.miraclesplus.top/api" /></label>
+            <div class="row" style="justify-content:space-between;align-items:center;margin:14px 0 8px">
+              <span class="lbl">小小怪实例</span>
+              <button class="btn" onclick="addXXGKamiInstance()">+ 添加实例</button>
+            </div>
+            <div id="xxgkami-instances"></div>
+            <p class="tiny muted" style="line-height:1.8">
+              实例 ID 为 16 位字母数字，区分大小写；API 密钥为 32 位十六进制。已配置实例的密钥留空表示保持原值，
+              更换 ID 或添加实例必须提供该实例自己的密钥。密钥保存后不回显。
+            </p>
+            <div class="row" style="align-items:center">
+              <button class="btn primary" id="xxgkami-save" onclick="saveXXGKami()">保存接入配置</button>
+              <button class="btn" id="xxgkami-check" onclick="checkXXGKamiHealth()">检测连接</button>
+              <span class="tiny muted" id="xxgkami-save-status"></span>
+            </div>
+            <div id="xxgkami-status" style="margin-top:14px"></div>
+            <p class="tiny muted" style="margin:12px 0 0;line-height:1.8">
+              小小怪卡密支持 0（永久）或 1~365 天。检测连接只校验密钥，不生成卡密。
+              发货结果未知时会停止自动重试；已建卡未送达时，需在订单详情核对卡串并人工处理。
+            </p>
+          </div>
+        </div>
+
         <div class="card">
           <div class="card-h">
             <div><h2>2018K 接入配置</h2>
@@ -499,6 +530,34 @@ select.in{appearance:none;background-image:linear-gradient(45deg,transparent 50%
             <p class="tiny muted" style="margin:14px 0 0;line-height:1.8">
               · 保存后立即生效，不需要重启服务；面板保存的值优先于 <code>.env</code>。<br />
               · 没有面板配置时，仍会读取 <code>XY_2018K_OPENID</code> / <code>XY_2018K_INSTANCES</code> 作为初始值。
+            </p>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:16px">
+          <div class="card-h">
+            <div><h2>MiniDaily专属链接</h2>
+              <p class="sub">账号入池 / 吧唧赠送链接由同机的 mdrd-webui 生成；地址与 API 密钥可在这里改</p></div>
+          </div>
+          <div class="card-b">
+            <div class="form-grid">
+              <label class="field"><span class="lbl">接入地址</span>
+                <input class="in" id="minidaily-base" placeholder="http://127.0.0.1:8790" /></label>
+              <label class="field"><span class="lbl">API 密钥（留空表示不修改）</span>
+                <input class="in" id="minidaily-key" type="password" autocomplete="new-password"
+                  placeholder="面板设置页生成的 43 位密钥" /></label>
+            </div>
+            <label class="check" style="margin-top:4px"><input type="checkbox" id="minidaily-clear-key" />
+              清空已保存的 API 密钥</label>
+            <div class="row" style="align-items:center;margin-top:12px">
+              <button class="btn primary" id="minidaily-save" onclick="saveMinidaily()">保存接入配置</button>
+              <span class="tiny muted" id="minidaily-save-status"></span>
+            </div>
+            <div id="minidaily-status" style="margin-top:14px"></div>
+            <p class="tiny muted" style="margin:12px 0 0;line-height:1.8">
+              · 密钥在 mdrd-webui 面板「设置」页生成，保存后立即生效，不需要重启服务。<br />
+              · 面板保存的值优先于 <code>.env</code>；地址留空表示保持原值。<br />
+              · 入池链接 30 分钟一次性有效，吧唧赠送链接 24 小时有效。
             </p>
           </div>
         </div>
@@ -548,7 +607,10 @@ select.in{appearance:none;background-image:linear-gradient(45deg,transparent 50%
                 <option value="send_failed">发送失败</option>
                 <option value="confirm_failed">确认发货失败（未发卡）</option>
                 <option value="upstream_failed">2018K 建卡失败</option>
-                <option value="invite_failed">二维码生成失败</option>
+                <option value="xxgkami_provisioning">小小怪建卡处理中 / 待核对</option>
+                <option value="xxgkami_unknown">小小怪结果未知</option>
+                <option value="xxgkami_manual">小小怪卡密待人工处理</option>
+                <option value="invite_failed">专属链接生成失败</option>
                 <option value="account_failed">账号池分配失败</option>
               </select>
             </div>
@@ -681,8 +743,9 @@ select.in{appearance:none;background-image:linear-gradient(45deg,transparent 50%
           <input class="in" id="rule-name" placeholder="例如：会员月卡" /></label>
         <label class="field"><span class="lbl">发货模式</span>
           <select class="in" id="rule-mode" onchange="onRuleMeta()">
-            <option value="upstream">2018K 卡密（推荐）</option>
-            <option value="minidaily">MiniDaily 二维码（扫码入池）</option>
+            <option value="xxgkami">小小怪卡密</option>
+            <option value="upstream">2018K 卡密</option>
+            <option value="minidaily">MiniDaily专属链接</option>
             <option value="accounts">账号池（专属链接）</option>
             <option value="card">本地卡密池</option>
             <option value="text">固定文案</option>
@@ -701,12 +764,28 @@ select.in{appearance:none;background-image:linear-gradient(45deg,transparent 50%
         <label class="field"><span class="lbl">优先级（大的先匹配）</span>
           <input class="in" id="rule-priority" type="number" placeholder="0" value="0" /></label>
       </div>
-      <div class="form-grid" id="rule-upstream-fields">
-        <label class="field" id="rule-instance-field"><span class="lbl">2018K 实例</span>
-          <select class="in" id="rule-instance" onchange="onRuleMeta()">
-            <option value="">— 先在 .env 配置实例 —</option>
+      <div class="form-grid" id="rule-minidaily-fields">
+        <label class="field"><span class="lbl">链接用途</span>
+          <select class="in" id="rule-link-type" onchange="onLinkTypeChange()">
+            <option value="invite">账号入池（买家填迷你号密码，按天数挂载）</option>
+            <option value="gift">吧唧赠送（买家自己选吧唧领取）</option>
           </select></label>
-        <label class="field" id="rule-duration-mode-field"><span class="lbl">卡密/二维码时长计算方式</span>
+        <label class="field" id="rule-star-field"><span class="lbl">吧唧星级（0 = 不限）</span>
+          <select class="in" id="rule-star">
+            <option value="0">不限（对方自选）</option>
+            <option value="1">1★</option>
+            <option value="2">2★</option>
+            <option value="3">3★</option>
+            <option value="4">4★</option>
+            <option value="5">5★</option>
+          </select></label>
+      </div>
+      <div class="form-grid" id="rule-upstream-fields">
+        <label class="field" id="rule-instance-field"><span class="lbl" id="rule-instance-label">卡密实例</span>
+          <select class="in" id="rule-instance" onchange="onRuleMeta()">
+            <option value="">— 先在设置页配置实例 —</option>
+          </select></label>
+        <label class="field" id="rule-duration-mode-field"><span class="lbl">卡密/专属链接时长计算方式</span>
           <select class="in" id="rule-duration-mode" onchange="onRuleMeta()">
             <option value="fixed">按本商品固定天数</option>
             <option value="tiers">按商品规格（天卡/周卡/月卡）</option>
@@ -738,7 +817,7 @@ select.in{appearance:none;background-image:linear-gradient(45deg,transparent 50%
         发完自动点「无需物流发货」</label>
       <label class="field"><span class="lbl">发货文案</span>
         <textarea class="in" id="rule-content" rows="5" oninput="updatePreview()"
-          placeholder="可用变量：{card} 卡密或专属链接 / {link} 账号池链接 / {qr_url} 二维码链接 / {buyer} 买家 / {amount} 订单金额 / {days} 天数 / {item_id} / {order_id} / {date}"></textarea>
+          placeholder="可用变量：{card} 卡密或专属链接 / {link} 账号池链接 / {qr_url} 专属链接 / {buyer} 买家 / {amount} 订单金额 / {days} 天数 / {star} 吧唧星级 / {item_id} / {order_id} / {date}"></textarea>
       </label>
       <div class="field">
         <span class="lbl">买家会收到这样的消息</span>
@@ -868,11 +947,14 @@ function saveAuthToken() {
 var S = { accounts: [], status: [], rules: [], replyRules: [], cards: [], stock: [], orders: [], messages: [], cfg: null, pool: { accounts: [], stock: [], links: [], base: "", ttl_days: 10 } };
 var SOCIAL_FORM_LOADED = false;
 var DEFAULT_CARD_CONTENT = "你好 {buyer}，这是你的卡密：\n\n{card}\n\n有效期 {days} 天，如有问题直接回复本消息。";
-var DEFAULT_QR_CONTENT = "你好 {buyer}，这是你的 MiniDailyReward 入池链接：\n\n{qr_url}\n\n挂载天数：{days} 天\n链接 10 分钟内有效，请尽快打开并按页面提示填写迷你号/密码。";
+var DEFAULT_QR_CONTENT = "你好 {buyer}，这是你的 MiniDaily 账号入池链接：\n\n{qr_url}\n\n挂载天数：{days} 天\n链接 30 分钟内有效，请尽快打开并按页面提示填写迷你号/密码。";
+var DEFAULT_GIFT_CONTENT = "你好 {buyer}，这是你的 MiniDaily 吧唧赠送链接：\n\n{qr_url}\n\n星级：{star}\n链接 24 小时内有效，请尽快打开并按页面提示填写迷你号、选择吧唧。";
 var DEFAULT_ACCOUNT_CONTENT = "你好 {buyer}，这是你的专属账号链接：\n\n{link}\n\n一次显示一个账号，可上一组 / 下一组；链接 {days} 天内有效，到期后账号会自动删除。";
 var QR_TIMER = null, QR_SID = null, ITEM_PRICES = {}, ITEM_INFO = {}, EDIT_ID = null, TICK = 0;
 var RULE_TIERS = [], RULE_TIER_ITEM = "";
 var K2018_FORM_LOADED = false;
+var XXGKAMI_FORM_LOADED = false;
+var MINIDAILY_FORM_LOADED = false;
 var REPLY_EDIT_ID = null;
 
 var VIEWS = ["overview", "accounts", "rules", "replies", "orders", "cards", "pool", "messages", "settings"];
@@ -1117,9 +1199,31 @@ function parseTiers(raw) {
   if (Array.isArray(raw)) return raw;
   try { return JSON.parse(raw || "[]"); } catch (e) { return []; }
 }
+function isCardProviderMode(mode) {
+  return mode === "upstream" || mode === "xxgkami";
+}
 function isAccountsMode() {
   var el = document.getElementById("rule-mode");
   return !!el && el.value === "accounts";
+}
+function isGiftMode() {
+  var mode = document.getElementById("rule-mode");
+  var lt = document.getElementById("rule-link-type");
+  return !!mode && mode.value === "minidaily" && !!lt && lt.value === "gift";
+}
+function tierModeKind() {
+  if (isAccountsMode()) return "accounts";
+  if (isGiftMode()) return "star";
+  return "days";
+}
+function defaultStarForLabel(label) {
+  var m = String(label || "").match(/(\d+)\s*(星|★)/);
+  if (m) return Math.min(5, Math.max(0, parseInt(m[1], 10)));
+  return 0;
+}
+function onLinkTypeChange() {
+  if (RULE_TIERS.length) renderTiers(RULE_TIERS);
+  onRuleMeta();
 }
 function defaultDaysForLabel(label) {
   var text = String(label || "");
@@ -1138,40 +1242,49 @@ function defaultAccountsForLabel(label) {
 function renderTiers(tiers) {
   var body = document.getElementById("rule-tiers");
   if (!body) return;
-  var accountsMode = isAccountsMode();
+  var kind = tierModeKind();
   if (!tiers || !tiers.length) {
     body.innerHTML = "<tr><td colspan='3' class='muted tiny'>还没有规格，点右上角「拉取规格」。</td></tr>";
     return;
   }
   body.innerHTML = tiers.map(function (t) {
-    var value = accountsMode
-      ? (Number(t.accounts) > 0 ? Number(t.accounts)
-          : (Number(t.days) > 0 ? Number(t.days) : defaultAccountsForLabel(t.label)))
-      : t.days;
-    var cls = accountsMode ? "tier-accounts" : "tier-days";
-    var min = accountsMode ? "1" : "0";
+    var value, cls, min, max;
+    if (kind === "accounts") {
+      value = Number(t.accounts) > 0 ? Number(t.accounts)
+        : (Number(t.days) > 0 ? Number(t.days) : defaultAccountsForLabel(t.label));
+      cls = "tier-accounts"; min = "1"; max = "10000";
+    } else if (kind === "star") {
+      value = Number(t.star) > 0 ? Number(t.star) : defaultStarForLabel(t.label);
+      cls = "tier-star"; min = "0"; max = "5";
+    } else {
+      value = t.days;
+      cls = "tier-days"; min = "0";
+      max = document.getElementById("rule-mode").value === "xxgkami" ? "365" : "36500";
+    }
     return "<tr data-sku='" + esc(t.sku_id || "") + "' data-label='" + esc(t.label || "规格") +
       "' data-price='" + esc(t.price) + "'><td><b>" + esc(t.label || "规格") + "</b></td>" +
       "<td class='num'>¥" + esc(t.price) + "</td>" +
-      "<td><input class='in " + cls + "' type='number' min='" + min + "' step='1' value='" +
+      "<td><input class='in " + cls + "' type='number' min='" + min + "' max='" + max + "' step='1' value='" +
       esc(value) + "' oninput='updateQuotaNote();updatePreview()' /></td></tr>";
   }).join("");
 }
 function collectTiers() {
   var rows = document.querySelectorAll("#rule-tiers tr");
-  var accountsMode = isAccountsMode();
+  var kind = tierModeKind();
   var out = [];
   for (var i = 0; i < rows.length; i++) {
     var row = rows[i];
     if (!row.getAttribute("data-sku")) continue;
-    var input = row.querySelector(accountsMode ? ".tier-accounts" : ".tier-days");
+    var input = row.querySelector(
+      kind === "accounts" ? ".tier-accounts" : (kind === "star" ? ".tier-star" : ".tier-days"));
     var value = Number(input ? input.value : 0);
     out.push({
       sku_id: row.getAttribute("data-sku") || "",
       label: row.getAttribute("data-label") || "规格",
       price: Number(row.getAttribute("data-price") || 0),
-      days: accountsMode ? 1 : value,
-      accounts: accountsMode ? value : 0
+      days: kind === "days" ? value : (kind === "accounts" ? 1 : 0),
+      accounts: kind === "accounts" ? value : 0,
+      star: kind === "star" ? value : 0
     });
   }
   return out;
@@ -1187,7 +1300,7 @@ async function loadSkus() {
     if (!skus.length) {
       document.getElementById("rule-tier-note").textContent =
         "这个商品没有返回规格（可能是单规格商品，或详情接口没给 skuList）。";
-      toast("没有拉到规格，可改用固定天数", true);
+      toast(isGiftMode() ? "没有拉到规格，可改用固定星级" : "没有拉到规格，可改用固定天数", true);
       return;
     }
     var old = collectTiers();
@@ -1198,13 +1311,22 @@ async function loadSkus() {
         var prevCount = prev ? Number(prev.accounts || prev.days || 0) : 0;
         return {
           sku_id: s.sku_id, label: s.label, price: s.price, days: 1,
-          accounts: prevCount > 0 ? prevCount : defaultAccountsForLabel(s.label)
+          accounts: prevCount > 0 ? prevCount : defaultAccountsForLabel(s.label),
+          star: 0
+        };
+      }
+      if (isGiftMode()) {
+        var prevStar = prev ? Number(prev.star || 0) : 0;
+        return {
+          sku_id: s.sku_id, label: s.label, price: s.price, days: 0, accounts: 0,
+          star: prevStar > 0 ? prevStar : defaultStarForLabel(s.label)
         };
       }
       return {
         sku_id: s.sku_id, label: s.label, price: s.price,
-        days: prev && prev.days > 0 ? prev.days : defaultDaysForLabel(s.label),
-        accounts: 0
+        days: prev && (prev.days > 0 || (document.getElementById("rule-mode").value === "xxgkami" && prev.days === 0))
+          ? prev.days : defaultDaysForLabel(s.label),
+        accounts: 0, star: 0
       };
     });
     RULE_TIER_ITEM = itemId;
@@ -1221,15 +1343,18 @@ async function loadSkus() {
 function fillInstancePick() {
   var sel = document.getElementById("rule-instance");
   if (!sel) return;
-  var instances = (S.cfg && S.cfg.k2018 && S.cfg.k2018.instances) || [];
-  var current = sel.value;
+  var provider = document.getElementById("rule-mode").value === "xxgkami" ? "xxgkami" : "k2018";
+  var instances = (S.cfg && S.cfg[provider] && S.cfg[provider].instances) || [];
+  var current = sel.dataset.provider === provider ? sel.value : "";
+  sel.dataset.provider = provider;
   sel.innerHTML = "<option value=''>— 请选择实例 —</option>" + (instances.length ? instances.map(function (it) {
     return "<option value='" + esc(it.software_id) + "'>" + esc(it.name) + "（…" + esc(it.tail) + "）</option>";
-  }).join("") : "<option value='' disabled>— 先在 .env 配置实例 —</option>");
+  }).join("") : "<option value='' disabled>— 先在设置页配置实例 —</option>");
   if (current) sel.value = current;
 }
-function instanceName(id) {
-  var instances = (S.cfg && S.cfg.k2018 && S.cfg.k2018.instances) || [];
+function instanceName(id, mode) {
+  var provider = mode === "xxgkami" ? "xxgkami" : "k2018";
+  var instances = (S.cfg && S.cfg[provider] && S.cfg[provider].instances) || [];
   for (var i = 0; i < instances.length; i++) {
     if (instances[i].software_id === id) return instances[i].name;
   }
@@ -1241,13 +1366,15 @@ function openRule(id) {
   if (EDIT_ID) {
     for (var i = 0; i < S.rules.length; i++) if (S.rules[i].id === EDIT_ID) r = S.rules[i];
   }
-  fillInstancePick();
   document.getElementById("rule-modal-title").textContent = r ? "编辑规则" : "新建规则";
   document.getElementById("rule-name").value = r ? r.name : "";
   document.getElementById("rule-mode").value = r ? r.mode : "upstream";
+  fillInstancePick();
   document.getElementById("rule-item").value = r ? r.item_id : "*";
   document.getElementById("rule-priority").value = r ? r.priority : 0;
   document.getElementById("rule-instance").value = r ? (r.software_id || "") : "";
+  document.getElementById("rule-link-type").value = r ? (r.link_type || "invite") : "invite";
+  document.getElementById("rule-star").value = String(r ? (r.star == null ? 0 : r.star) : 0);
   document.getElementById("rule-duration-mode").value = r ? (r.duration_mode || "fixed") : "fixed";
   document.getElementById("rule-fixed-days").value = r ? (r.fixed_days == null ? 1 : r.fixed_days) : 1;
   document.getElementById("rule-days-per-cny").value = r ? (r.days_per_cny || 1) : 1;
@@ -1271,42 +1398,72 @@ function closeRule() {
 }
 function onRuleMeta() {
   var mode = document.getElementById("rule-mode").value;
-  var upstream = mode === "upstream";
+  var upstream = isCardProviderMode(mode);
+  fillInstancePick();
+  document.getElementById("rule-instance-label").textContent = mode === "xxgkami" ? "小小怪实例" : "2018K 实例";
+  document.getElementById("rule-fixed-days").max = mode === "xxgkami" ? "365" : "36500";
+  document.getElementById("rule-days-per-cny").max = mode === "xxgkami" ? "365" : "3650";
+  document.querySelectorAll("#rule-tiers .tier-days").forEach(function (input) {
+    input.max = mode === "xxgkami" ? "365" : "36500";
+  });
   var minidaily = mode === "minidaily";
   var accounts = mode === "accounts";
+  var linkType = minidaily ? (document.getElementById("rule-link-type").value || "invite") : "invite";
+  var gift = minidaily && linkType === "gift";
   var durationMode = document.getElementById("rule-duration-mode").value;
   if (accounts) {
     durationMode = "tiers";
     document.getElementById("rule-duration-mode").value = "tiers";
   }
+  var perAmountOpt = document.querySelector("#rule-duration-mode option[value='per_amount']");
+  if (perAmountOpt) perAmountOpt.disabled = gift;
+  if (gift && durationMode === "per_amount") {
+    durationMode = "fixed";
+    document.getElementById("rule-duration-mode").value = "fixed";
+  }
   var tierMode = durationMode === "tiers";
   var delivery = upstream || minidaily;
-  var tierDelivery = delivery || accounts;
+  var dayFields = upstream || (minidaily && !gift);
+  var tierDelivery = upstream || minidaily || accounts;
+  document.getElementById("rule-minidaily-fields").style.display = minidaily ? "grid" : "none";
+  document.getElementById("rule-star-field").style.display = gift && !tierMode ? "grid" : "none";
   document.getElementById("rule-instance-field").style.display = upstream ? "grid" : "none";
   document.getElementById("rule-duration-mode-field").style.display = delivery ? "grid" : "none";
   document.getElementById("rule-upstream-fields").style.display = delivery ? "grid" : "none";
-  document.getElementById("rule-duration-fields").style.display = delivery && !tierMode ? "grid" : "none";
+  document.getElementById("rule-duration-fields").style.display = dayFields && !tierMode ? "grid" : "none";
   document.getElementById("rule-tier-fields").style.display = tierDelivery && tierMode ? "block" : "none";
   document.getElementById("rule-fixed-days").disabled = durationMode !== "fixed";
   document.getElementById("rule-days-per-cny").disabled = durationMode !== "per_amount";
   var tierTitle = document.getElementById("rule-tier-title");
-  if (tierTitle) tierTitle.textContent = accounts ? "商品规格与账号数量" : "商品规格与卡密天数";
+  if (tierTitle) {
+    tierTitle.textContent = accounts ? "商品规格与账号数量"
+      : gift ? "商品规格与吧唧星级" : "商品规格与卡密天数";
+  }
   var tierHead = document.getElementById("rule-tier-days-head");
-  if (tierHead) tierHead.textContent = accounts ? "账号数" : "卡密天数";
+  if (tierHead) tierHead.textContent = accounts ? "账号数" : (gift ? "星级" : "卡密天数");
   var tierNote = document.getElementById("rule-tier-note");
   if (tierNote) {
     tierNote.textContent = accounts
       ? "点「拉取规格」获取每个规格的售价，再填这一档每件发多少个账号；实际数量 = 每件账号数 × 订单件数。"
-      : "点「拉取规格」获取天卡/周卡/月卡的售价，再给每一档填卡密天数；某档填 0 表示永久卡。";
+      : gift
+        ? "点「拉取规格」获取每个规格的售价，再给每一档填赠送星级（0 = 不限，1~5 = 只送该星级）；按订单实付金额匹配档位。"
+        : "点「拉取规格」获取天卡/周卡/月卡的售价，再给每一档填卡密天数；某档填 0 表示永久卡。";
   }
   var content = document.getElementById("rule-content");
-  if (minidaily && (!content.value.trim() || content.value === DEFAULT_CARD_CONTENT)) {
-    content.value = DEFAULT_QR_CONTENT;
+  if (minidaily && (!content.value.trim() || content.value === DEFAULT_CARD_CONTENT
+      || content.value === DEFAULT_QR_CONTENT || content.value === DEFAULT_GIFT_CONTENT)) {
+    content.value = gift ? DEFAULT_GIFT_CONTENT : DEFAULT_QR_CONTENT;
   }
   if (accounts && (!content.value.trim() || content.value === DEFAULT_CARD_CONTENT)) {
     content.value = DEFAULT_ACCOUNT_CONTENT;
   }
+  if (upstream && (content.value === DEFAULT_QR_CONTENT || content.value === DEFAULT_GIFT_CONTENT)) {
+    content.value = DEFAULT_CARD_CONTENT;
+  }
   updateQuotaNote();
+  if (mode === "xxgkami") {
+    document.getElementById("quota-note").textContent += "　（仅 0 = 永久或 1~365 天；订单换算超限会拒绝发卡）";
+  }
   updatePreview();
 }
 function dayText(days) {
@@ -1347,16 +1504,23 @@ function updateQuotaNote() {
     }).join("　·　") + "　（实际 = 每件账号数 × 订单件数）";
     return;
   }
-  if ((mode !== "upstream" && mode !== "minidaily") || !S.cfg) { el.textContent = ""; return; }
+  if ((!isCardProviderMode(mode) && mode !== "minidaily") || !S.cfg) { el.textContent = ""; return; }
+  var giftNow = isGiftMode();
   var durationMode = document.getElementById("rule-duration-mode").value;
+  if (giftNow && durationMode !== "tiers") {
+    var fixedStar = Number(document.getElementById("rule-star").value || 0);
+    el.textContent = head + " → 每单固定 " + (fixedStar === 0 ? "不限星级" : fixedStar + "★");
+    return;
+  }
   if (durationMode === "tiers") {
     var tiers = collectTiers();
     if (!tiers.length) {
-      el.textContent = head + " → 按商品规格：先点「拉取规格」，再逐档填天数";
+      el.textContent = head + " → 按商品规格：先点「拉取规格」，再逐档填" + (giftNow ? "星级" : "天数");
       return;
     }
     el.textContent = head + " → " + tiers.map(function (t) {
-      return (t.label || "规格") + " ¥" + t.price + " = " + dayText(t.days);
+      return (t.label || "规格") + " ¥" + t.price + " = " +
+        (giftNow ? (Number(t.star) === 0 ? "不限" : t.star + "★") : dayText(t.days));
     }).join("　·　");
     return;
   }
@@ -1401,6 +1565,9 @@ function updatePreview() {
     out = out.replace(/\{days\}\s*天/g, "永久").replace(/\{quota\}\s*天/g, "永久");
   }
   for (var k in sample) out = out.split("{" + k + "}").join(sample[k]);
+  if (previewMode === "xxgkami" && previewDays > 365) {
+    out += "\n⚠ 当前示例超过 365 天，小小怪将拒绝此时长，请调整换算比例。";
+  }
   el.textContent = out;
 }
 async function saveRule() {
@@ -1411,20 +1578,29 @@ async function saveRule() {
   var mode = document.getElementById("rule-mode").value;
   var minidaily = mode === "minidaily";
   var accounts = mode === "accounts";
-  if (mode === "upstream" && !document.getElementById("rule-instance").value) {
-    toast("请选择 2018K 实例（先在 .env 配置 XY_2018K_INSTANCES）", true); return;
+  if (isCardProviderMode(mode) && !document.getElementById("rule-instance").value) {
+    toast("请选择" + (mode === "xxgkami" ? "小小怪" : "2018K") + "实例（先在设置页配置）", true); return;
   }
   var itemId = document.getElementById("rule-item").value.trim() || "*";
+  var linkType = minidaily ? (document.getElementById("rule-link-type").value || "invite") : "invite";
+  var gift = minidaily && linkType === "gift";
+  var star = Number(document.getElementById("rule-star").value || 0);
+  if (gift && !(star >= 0 && star <= 5)) {
+    toast("吧唧星级只能是 0~5", true); return;
+  }
   var durationMode = document.getElementById("rule-duration-mode").value;
   if (accounts) durationMode = "tiers";
+  if (gift && durationMode === "per_amount") durationMode = "fixed";
   var tiers = collectTiers();
   var fixedDays = Number(document.getElementById("rule-fixed-days").value || 0);
-  if (minidaily && !(fixedDays >= 0)) {
-    toast("二维码挂载天数不能为负数", true); return;
+  if (minidaily && !gift && !(fixedDays >= 0)) {
+    toast("账号入池天数不能为负数", true); return;
   }
-  if ((mode === "upstream" || minidaily || accounts) && durationMode === "tiers") {
+  if ((isCardProviderMode(mode) || minidaily || accounts) && durationMode === "tiers") {
     if (!tiers.length) {
-      toast(accounts ? "先点「拉取规格」，再给每个规格填账号数" : "先点「拉取规格」，再给每个规格填天数", true);
+      toast(accounts ? "先点「拉取规格」，再给每个规格填账号数"
+        : gift ? "先点「拉取规格」，再给每个规格填赠送星级"
+        : "先点「拉取规格」，再给每个规格填天数", true);
       return;
     }
     if (RULE_TIER_ITEM !== itemId) { toast("当前规格不属于这个商品，请重新点「拉取规格」", true); return; }
@@ -1432,9 +1608,22 @@ async function saveRule() {
       if (accounts && !(tiers[i].accounts >= 1)) {
         toast("规格「" + tiers[i].label + "」的账号数至少填 1", true); return;
       }
-      if (!accounts && !(tiers[i].days >= 0)) {
+      if (gift && !(tiers[i].star >= 0 && tiers[i].star <= 5)) {
+        toast("规格「" + tiers[i].label + "」的星级只能是 0~5", true); return;
+      }
+      if (!accounts && !gift && !(tiers[i].days >= 0)) {
         toast("规格「" + tiers[i].label + "」的天数不能为负数", true); return;
       }
+    }
+  }
+  if (mode === "xxgkami") {
+    if (!Number.isInteger(fixedDays) || fixedDays < 0 || fixedDays > 365
+        || tiers.some(function (t) { return !Number.isInteger(t.days) || t.days < 0 || t.days > 365; })) {
+      toast("小小怪时长仅支持 0（永久）或 1~365 天", true); return;
+    }
+    var perDays = Number(document.getElementById("rule-days-per-cny").value);
+    if (durationMode === "per_amount" && (!(perDays > 0) || perDays > 365)) {
+      toast("小小怪每元天数须大于 0 且不超过 365；最终订单时长不得超过 365 天", true); return;
     }
   }
   var body = JSON.stringify({
@@ -1449,6 +1638,8 @@ async function saveRule() {
     fixed_days: fixedDays,
     days_per_cny: Number(document.getElementById("rule-days-per-cny").value || 1),
     price_tiers: tiers,
+    link_type: linkType,
+    star: linkType === "gift" ? star : 0,
     enabled: true
   });
   try {
@@ -1680,6 +1871,9 @@ function orderPill(status) {
     send_failed: ["err", "发送失败"],
     confirm_failed: ["err", "确认发货失败（未发卡）"],
     upstream_failed: ["warn", "2018K 建卡失败"],
+    xxgkami_provisioning: ["warn", "小小怪建卡处理中 / 待核对"],
+    xxgkami_unknown: ["err", "小小怪结果未知（请人工核对）"],
+    xxgkami_manual: ["err", "小小怪卡密待人工处理"],
     invite_failed: ["warn", "二维码生成失败"],
     account_failed: ["warn", "账号池分配失败"]
   };
@@ -1717,7 +1911,7 @@ function renderOverviewBanner() {
   var out = "";
   if (S.cfg.dry_run) {
     out += "<div class='banner warn' style='margin-bottom:12px'><span class='ic'>🧪</span><div>" +
-      "<b>当前是 DRY-RUN 模式</b> —— 只会打日志，不会真的发消息、也不会建 2018K 卡密。" +
+      "<b>当前是 DRY-RUN 模式</b> —— 只会打日志，不会真的发消息、也不会建卡密。" +
       "确认流程跑通后把 <code>XY_DRY_RUN=0</code> 再重启。</div></div>";
   }
   if (!S.cfg.k2018 || !S.cfg.k2018.ready) {
@@ -1798,6 +1992,15 @@ function renderRules() {
         (h.ok === false ? "<br>原因：" + esc(h.error || "实例自检失败") + "；修好连接前发货会失败。" : "") +
         "</div></div>";
     }
+    var xxg = S.cfg.xxgkami || {};
+    if (xxg.ready || S.rules.some(function (r) { return r.mode === "xxgkami"; })) {
+      var xxh = xxg.health || {};
+      var xxstate = !xxg.ready ? "未配置" : xxh.ok === true ? "已接通" : xxh.ok === false ? "连接异常" : "未检测";
+      banner.innerHTML += "<div class='banner " + (xxh.ok === true && xxg.ready ? "ok" : "warn") +
+        "' style='margin-top:10px'><div><b>小小怪 " + xxstate + "</b>　实例：" +
+        esc((xxg.instances || []).map(function (item) { return item.name; }).join(" / ")) +
+        "　·　时长 0 = 永久或 1~365 天；结果未知的订单需人工核对。</div></div>";
+    }
     var unbound = S.rules.filter(function (r) {
       return r.mode === "upstream" && !r.software_id;
     });
@@ -1827,21 +2030,24 @@ function renderRules() {
         : "按规格（未配置）";
     }
     var strategy = r.mode === "minidaily"
-      ? (r.duration_mode === "tiers" ? "二维码 " + tierText
-        : r.duration_mode === "per_amount" ? "二维码每元 " + (r.days_per_cny || 1) + " 天"
-        : "二维码挂载 " + dayText(r.fixed_days == null ? 1 : r.fixed_days))
+      ? ((r.link_type || "invite") === "gift"
+        ? "吧唧赠送 " + (Number(r.star || 0) === 0 ? "不限星级" : r.star + "★")
+        : (r.duration_mode === "tiers" ? "入池 " + tierText
+          : r.duration_mode === "per_amount" ? "入池每元 " + (r.days_per_cny || 1) + " 天"
+          : "入池挂载 " + dayText(r.fixed_days == null ? 1 : r.fixed_days)))
       : r.mode === "accounts" ? "按订单数量分配 · 链接 " + (S.pool.ttl_days || 10) + " 天"
-      : r.mode !== "upstream" ? "<span class='muted'>—</span>"
-      : (esc(instanceName(r.software_id)) + "　" + priceText +
+      : !isCardProviderMode(r.mode) ? "<span class='muted'>—</span>"
+      : (esc(instanceName(r.software_id, r.mode)) + "　" + priceText +
         (r.duration_mode === "fixed"
           ? "固定 " + dayText(r.fixed_days == null ? 1 : r.fixed_days)
           : r.duration_mode === "tiers" ? tierText
           : "每元 " + (r.days_per_cny || 1) + " 天"));
-    var modeName = r.mode === "minidaily" ? "MiniDaily 二维码"
+    var modeName = r.mode === "minidaily" ? "MiniDaily专属链接"
       : r.mode === "upstream" ? "2018K 卡密"
+      : r.mode === "xxgkami" ? "小小怪卡密"
       : r.mode === "accounts" ? "账号池（专属链接）"
       : r.mode === "card" ? "本地卡密池" : "固定文案";
-    var modeCls = (r.mode === "upstream" || r.mode === "minidaily" || r.mode === "accounts") ? "info" : "plain";
+    var modeCls = (isCardProviderMode(r.mode) || r.mode === "minidaily" || r.mode === "accounts") ? "info" : "plain";
     return "<tr><td><b>" + esc(r.name) + "</b></td>" +
       "<td><code>" + esc(r.item_id) + "</code></td>" +
       "<td><span class='pill " + modeCls + "'><span class='dot'></span>" + modeName + "</span></td>" +
@@ -2099,6 +2305,34 @@ async function clearMessages() {
 }
 
 /* ---------- 设置 ---------- */
+async function saveMinidaily() {
+  var btn = document.getElementById("minidaily-save");
+  var status = document.getElementById("minidaily-save-status");
+  btn.disabled = true; status.textContent = "保存中…";
+  try {
+    var r = await api("/api/config/minidaily", {
+      method: "PUT",
+      body: JSON.stringify({
+        api_base: (document.getElementById("minidaily-base").value || "").trim(),
+        api_key: document.getElementById("minidaily-key").value || "",
+        clear_key: document.getElementById("minidaily-clear-key").checked
+      })
+    });
+    document.getElementById("minidaily-key").value = "";
+    document.getElementById("minidaily-clear-key").checked = false;
+    MINIDAILY_FORM_LOADED = false;
+    status.textContent = "已保存，立即生效";
+    if (S.cfg && r && r.minidaily) S.cfg.minidaily = r.minidaily;
+    renderSettings();
+    toast("MiniDaily 接入配置已保存");
+  } catch (e) {
+    status.textContent = "";
+    toast(e.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 function renderSettings() {
   if (!S.cfg) return;
   var box = document.getElementById("settings-banner");
@@ -2128,6 +2362,37 @@ function renderSettings() {
     fillK2018Form(k);
     K2018_FORM_LOADED = true;
   }
+  var xxg = S.cfg.xxgkami || {};
+  if (!XXGKAMI_FORM_LOADED) {
+    fillXXGKamiForm(xxg); XXGKAMI_FORM_LOADED = true;
+  }
+  var xxgHealth = xxg.health || {};
+  var xxgState = !xxg.ready ? "未配置" : xxgHealth.ok === true ? "连接正常"
+    : xxgHealth.ok === false ? "连接异常" : "尚未检测";
+  document.getElementById("xxgkami-status").innerHTML =
+    "<p class='tiny muted' style='margin:0'>当前状态：<b>" + xxgState + "</b>　·　实例 " +
+    (xxg.instances || []).length + " 个　·　上次检测 " + epochTime(xxgHealth.checked_at) + "</p>" +
+    (xxgHealth.error ? "<p class='tiny' style='color:var(--err)'>" + esc(xxgHealth.error) + "</p>" : "") +
+    (xxg.instances || []).map(function (item) {
+      var probe = (xxgHealth.instances || []).filter(function (h) {
+        return (h.instance_id || h.software_id) === item.instance_id;
+      })[0] || {};
+      return "<p class='tiny muted' style='margin:5px 0 0'>" + esc(item.name) + "（…" + esc(item.tail) +
+        "） · 密钥" + (item.api_key_set ? "已保存" : "未保存") +
+        (probe.ok === true ? " · 检测正常" : probe.ok === false ? " · " + esc(probe.error || "检测失败") : "") + "</p>";
+    }).join("");
+  var md = S.cfg.minidaily || {};
+  if (!MINIDAILY_FORM_LOADED) {
+    document.getElementById("minidaily-base").value = md.api_base || "";
+    document.getElementById("minidaily-key").value = "";
+    document.getElementById("minidaily-clear-key").checked = false;
+    MINIDAILY_FORM_LOADED = true;
+  }
+  document.getElementById("minidaily-status").innerHTML =
+    "<p class='tiny muted' style='margin:0'>当前状态：" +
+    (md.ready ? "<span class='ok'>已配置</span>" : "<b style='color:var(--err)'>未配置</b>") +
+    "　·　地址 <code>" + esc(md.api_base || "") + "</code>" +
+    "　·　API 密钥 " + (md.api_key_set ? "已保存（不回显）" : "未保存") + "</p>";
   var social = S.cfg.social || {};
   if (!SOCIAL_FORM_LOADED) {
     document.getElementById("social-auto-receive-flower").checked = social.auto_receive_flower !== false;
@@ -2150,6 +2415,86 @@ function renderSettings() {
     "　·　实例 " + (k.instances || []).length + " 个" +
     "　·　接口 <code>" + esc(k.api_base || "") + "</code></p>";
 }
+function xxgkamiInstanceRow(item) {
+  item = item || {};
+  return "<div class='xxgkami-instance' style='border-bottom:1px solid var(--line);padding:10px 0'>" +
+    "<div class='form-grid'>" +
+    "<label class='field'><span class='lbl'>实例名</span><input class='in xxgkami-inst-name' maxlength='32' value='" + esc(item.name || "") + "' placeholder='实例名称' /></label>" +
+    "<label class='field'><span class='lbl'>实例 ID（区分大小写）</span><input class='in xxgkami-inst-id' maxlength='16' value='" + esc(item.instance_id || "") + "' placeholder='16 位字母数字' oninput='updateXXGKamiKeyHint(this)' /></label>" +
+    "<label class='field'><span class='lbl'>API 密钥</span><input class='in xxgkami-inst-key' type='password' autocomplete='new-password' placeholder='" +
+    (item.api_key_set ? "已保存（留空不修改）" : "请输入该实例的 32 位密钥") + "' /></label></div>" +
+    "<button class='link danger' style='margin-top:5px' onclick='removeXXGKamiInstance(this)'>删除实例</button></div>";
+}
+function fillXXGKamiForm(k) {
+  document.getElementById("xxgkami-base").value = k.api_base || "";
+  document.getElementById("xxgkami-instances").innerHTML = (k.instances || []).map(xxgkamiInstanceRow).join("");
+  if (!(k.instances || []).length) addXXGKamiInstance(false);
+}
+function addXXGKamiInstance(focus) {
+  var box = document.getElementById("xxgkami-instances");
+  box.insertAdjacentHTML("beforeend", xxgkamiInstanceRow());
+  if (focus !== false) box.lastElementChild.querySelector(".xxgkami-inst-name").focus();
+}
+function updateXXGKamiKeyHint(input) {
+  var instanceId = input.value.trim();
+  var items = (S.cfg && S.cfg.xxgkami && S.cfg.xxgkami.instances) || [];
+  var saved = items.some(function (item) { return item.instance_id === instanceId && item.api_key_set; });
+  input.closest(".xxgkami-instance").querySelector(".xxgkami-inst-key").placeholder = saved
+    ? "已保存（留空不修改）" : "新 ID 必须提供自己的密钥";
+}
+function removeXXGKamiInstance(button) {
+  var row = button.closest(".xxgkami-instance");
+  var instanceId = row.querySelector(".xxgkami-inst-id").value.trim();
+  var used = (S.rules || []).some(function (r) { return r.mode === "xxgkami" && r.software_id === instanceId; });
+  if (used && !confirm("有小小怪规则正在使用这个实例，删除后这些规则将无法发货。继续删除？")) return;
+  row.remove();
+}
+async function saveXXGKami() {
+  var rows = document.querySelectorAll("#xxgkami-instances .xxgkami-instance");
+  var items = [];
+  var names = Object.create(null), ids = Object.create(null);
+  var saved = (S.cfg && S.cfg.xxgkami && S.cfg.xxgkami.instances) || [];
+  for (var i = 0; i < rows.length; i++) {
+    var name = rows[i].querySelector(".xxgkami-inst-name").value.trim();
+    var instanceId = rows[i].querySelector(".xxgkami-inst-id").value.trim();
+    var key = rows[i].querySelector(".xxgkami-inst-key").value.trim();
+    if (!name && !instanceId && !key) continue;
+    if (!name || names[name.toLowerCase()]) { toast("实例名不能为空或重复", true); return; }
+    if (!/^[A-Za-z0-9]{16}$/.test(instanceId)) { toast("实例 ID 必须是 16 位字母数字，区分大小写", true); return; }
+    if (ids[instanceId]) { toast("实例 ID 重复", true); return; }
+    var canKeep = saved.some(function (item) { return item.instance_id === instanceId && item.api_key_set; });
+    if ((key && !/^[0-9a-fA-F]{32}$/.test(key)) || (!key && !canKeep)) {
+      toast("请提供该实例自己的 32 位十六进制 API 密钥", true); return;
+    }
+    names[name.toLowerCase()] = true; ids[instanceId] = true;
+    items.push({name: name, instance_id: instanceId, api_key: key});
+  }
+  if (items.length > 20) { toast("最多保存 20 个小小怪实例", true); return; }
+  var button = document.getElementById("xxgkami-save");
+  var status = document.getElementById("xxgkami-save-status");
+  button.disabled = true; status.textContent = "保存中…";
+  try {
+    var response = await api("/api/config/xxgkami", {method: "PUT", body: JSON.stringify({
+      api_base: document.getElementById("xxgkami-base").value.trim(), instances: items
+    })});
+    S.cfg.xxgkami = response.xxgkami;
+    XXGKAMI_FORM_LOADED = false;
+    renderSettings(); fillInstancePick(); renderSide(); renderRules();
+    status.textContent = response.reload_ok === false ? "已保存，但运行连接重载失败，请检查服务状态" : "已保存，立即生效";
+    toast(status.textContent, response.reload_ok === false);
+  } catch (e) { status.textContent = ""; toast(e.message, true); }
+  finally { button.disabled = false; }
+}
+async function checkXXGKamiHealth() {
+  var button = document.getElementById("xxgkami-check");
+  var old = button.textContent; button.disabled = true; button.textContent = "检测中…";
+  try {
+    await api("/api/xxgkami/check", {method: "POST"});
+    toast("小小怪连接检测完成"); await refresh(true);
+  } catch (e) { toast(e.message, true); }
+  finally { button.disabled = false; button.textContent = old; }
+}
+
 function k2018InstanceRow(name, softwareId) {
   return "<div class='k2018-instance' style='display:grid;grid-template-columns:1fr 2fr auto;gap:8px;margin-bottom:7px'>" +
     "<input class='in k2018-inst-name' maxlength='32' placeholder='实例名，如 Miracles' value='" + esc(name || "") + "' />" +
@@ -2324,6 +2669,13 @@ function renderSide() {
       up.innerHTML = "<span class='dot warn'></span><span title='点设置页「重新检测」获取状态'>2018K 未检测</span>";
     }
   }
+  var xxg = (S.cfg && S.cfg.xxgkami) || {};
+  var xxgHealth = xxg.health || {};
+  var xxgLabel = !xxg.ready ? "小小怪 未配置" : xxgHealth.ok === true ? "小小怪 已接通"
+    : xxgHealth.ok === false ? "小小怪 连接异常" : "小小怪 未检测";
+  var xxgClass = !xxg.ready || xxgHealth.ok === false ? "err" : xxgHealth.ok === true ? "ok" : "warn";
+  document.getElementById("side-xxgkami").innerHTML = "<span class='dot " + xxgClass +
+    "'></span><span>" + xxgLabel + "</span>";
   var mode = document.getElementById("side-mode");
   if (S.cfg) {
     mode.innerHTML = S.cfg.dry_run

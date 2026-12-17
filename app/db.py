@@ -51,6 +51,9 @@ CREATE TABLE IF NOT EXISTS rules (
     days_per_cny REAL NOT NULL DEFAULT 1,
     -- 多规格商品：JSON [{sku_id,label,price,days}]
     price_tiers TEXT NOT NULL DEFAULT '[]',
+    -- MiniDaily 专属链接：invite 账号入池 / gift 吧唧赠送
+    link_type TEXT NOT NULL DEFAULT 'invite',
+    star INTEGER NOT NULL DEFAULT 0,
     priority INTEGER NOT NULL DEFAULT 0,
     remark TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
@@ -206,6 +209,8 @@ MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("orders", "duration_days", "INTEGER"),
     ("orders", "software_id", "TEXT"),
     ("messages", "msg_type", "TEXT NOT NULL DEFAULT 'chat'"),
+    ("rules", "link_type", "TEXT NOT NULL DEFAULT 'invite'"),
+    ("rules", "star", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 
@@ -453,19 +458,23 @@ class Database:
             int(payload.get("fixed_days") or 0),
             float(payload.get("days_per_cny") or 1),
             json.dumps(payload.get("price_tiers") or [], ensure_ascii=False),
+            payload.get("link_type") or "invite",
+            int(payload.get("star") or 0),
         )
         if rule_id:
             await self.execute(
                 "UPDATE rules SET name = ?, item_id = ?, enabled = ?, mode = ?, content = ?,"
                 " auto_confirm = ?, priority = ?, remark = ?, software_id = ?, duration_mode = ?,"
-                " fixed_days = ?, days_per_cny = ?, price_tiers = ?, updated_at = ? WHERE id = ?",
+                " fixed_days = ?, days_per_cny = ?, price_tiers = ?, link_type = ?, star = ?,"
+                " updated_at = ? WHERE id = ?",
                 (*values, ts, rule_id),
             )
             return rule_id
         return await self.execute(
             "INSERT INTO rules (name, item_id, enabled, mode, content, auto_confirm, priority, remark,"
-            " software_id, duration_mode, fixed_days, days_per_cny, price_tiers, created_at, updated_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " software_id, duration_mode, fixed_days, days_per_cny, price_tiers, link_type, star,"
+            " created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (*values, ts, ts),
         )
     async def delete_rule(self, rule_id: int) -> None:
@@ -860,15 +869,16 @@ class Database:
     # ---------------------------------------------------------------- 订单
 
     async def delivered_order_exists(self, account_id: int, order_id: str | None) -> bool:
-        """这个订单是否已经成功发过货。
+        """已发货或小小怪已耐久预占的订单，不允许自动重放。
 
-        只认 delivered：失败记录（upstream_failed / send_failed）不算，
-        否则改好配置后同一单永远重试不了。
+        2018K 失败记录仍允许重试；小小怪没有幂等/查询建卡结果协议，
+        处理中、未知、待人工处理状态必须先核对，不能再次建卡。
         """
         if not order_id:
             return False
         row = await self.fetch_one(
-            "SELECT id FROM orders WHERE account_id = ? AND order_id = ? AND status = 'delivered'",
+            "SELECT id FROM orders WHERE account_id = ? AND order_id = ? "
+            "AND status IN ('delivered', 'xxgkami_provisioning', 'xxgkami_unknown', 'xxgkami_manual')",
             (account_id, order_id),
         )
         return row is not None
@@ -892,12 +902,19 @@ class Database:
             raise ValueError(f"不允许的列名：{sorted(unknown)}")
         return list(fields)
 
+    #: 小小怪一旦预占，必须人工核对后才能解除；审计/其他路径不得降级。
+    _XXGKAMI_BLOCKED = frozenset({
+        "xxgkami_provisioning", "xxgkami_unknown", "xxgkami_manual",
+    })
+
     #: mark_sending 不允许覆盖的状态：已经发出、结果未知，或正由另一条路径发送。
     _SENDING_CLAIM_BLOCKED = frozenset({
         "delivered", "sending", "send_unknown", "topup_unknown",
-    })
+    }) | _XXGKAMI_BLOCKED
 
-    async def mark_sending(self, **fields: Any) -> bool:
+    async def mark_sending(
+        self, *, claim_status: str = "sending", **fields: Any
+    ) -> bool:
         """原子认领发货：把订单从「可重试」推进到 sending。
 
         两条触发路径（IM 推送 + 订单轮询）各自决策、各自锁卡后，都调
@@ -906,7 +923,9 @@ class Database:
         delivered / sending / send_unknown 一律拒绝，失败状态允许重试。
         返回 True 表示本次抢到了发送权。
         """
-        fields["status"] = "sending"
+        if claim_status not in ("sending", "xxgkami_provisioning"):
+            raise ValueError("不允许的认领状态")
+        fields["status"] = claim_status
         fields.setdefault("created_at", now_iso())
         names = self._checked_columns(fields, self._ORDER_COLUMNS)
         account_id = fields.get("account_id")
@@ -997,6 +1016,22 @@ class Database:
             if existing is not None:
                 update_fields = dict(fields)
                 previous_status = str(existing["status"] or "")
+                if (
+                    previous_status == "delivered"
+                    and str(existing["detail"] or "").startswith("小小怪卡密；")
+                    and update_fields.get("status", previous_status) != "delivered"
+                ):
+                    # 小小怪成功结果也不能被另一路迟到的失败/审计覆盖。
+                    await conn.rollback()
+                    return int(existing["id"])
+                if (
+                    previous_status in self._XXGKAMI_BLOCKED
+                    and update_fields.get("status", previous_status)
+                    not in self._XXGKAMI_BLOCKED | {"delivered"}
+                ):
+                    # 另一路旧决策的失败/blocked 日志不能解除非幂等建卡预占。
+                    await conn.rollback()
+                    return int(existing["id"])
                 if (
                     previous_status == "blocked"
                     and update_fields.get("status") != "blocked"

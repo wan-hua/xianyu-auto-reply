@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass, field
@@ -28,6 +29,7 @@ _load_dotenv(BASE_DIR / ".env")
 #: 2018K 卡密验证平台的默认地址（公开 API / 后台 API 是两套）
 DEFAULT_K2018_API_BASE = "https://api.2018k.cn/v3"
 DEFAULT_K2018_ADMIN_BASE = "https://admin.2018k.cn"
+DEFAULT_XXGKAMI_API_BASE = "https://kami.miraclesplus.top/api"
 
 _OPENID_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 
@@ -75,6 +77,46 @@ def parse_k2018_instances(raw: str) -> list[K2018Instance]:
         items.append(K2018Instance(name=name or ("实例" + sid[-8:]), software_id=sid.upper()))
     return items
 
+
+@dataclass(slots=True, frozen=True)
+class XXGKamiInstance:
+    """小小怪实例：大小写敏感 ID，每个实例使用自己的 API 密钥。"""
+
+    name: str
+    instance_id: str
+    api_key: str = field(repr=False)
+
+    @property
+    def tail(self) -> str:
+        return self.instance_id[-8:]
+
+
+def parse_xxgkami_instances(raw: str) -> list[XXGKamiInstance]:
+    """解析 XY_XXGKAMI_INSTANCES JSON；忽略无效条目且不输出凭据。"""
+    try:
+        rows = json.loads(raw or "[]")
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(rows, list):
+        return []
+    items: list[XXGKamiInstance] = []
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        instance_id = row.get("instance_id", "")
+        api_key = row.get("api_key", "")
+        name = row.get("name", "")
+        if not all(isinstance(value, str) for value in (instance_id, api_key, name)):
+            continue
+        instance_id, api_key, name = instance_id.strip(), api_key.strip(), name.strip()
+        if not re.fullmatch(r"[A-Za-z0-9]{16}", instance_id):
+            continue
+        if not re.fullmatch(r"[0-9a-fA-F]{32}", api_key) or instance_id in seen:
+            continue
+        seen.add(instance_id)
+        items.append(XXGKamiInstance(name or ("实例" + instance_id[-8:]), instance_id, api_key))
+    return items
 
 def _float(name: str, default: float) -> float:
     """读一个浮点配置；没配或者填错就用默认值。"""
@@ -212,14 +254,30 @@ class Settings:
         default_factory=lambda: os.getenv("XY_2018K_ADMIN_PASSWORD", "").strip()
     )
 
-    # MiniDailyReward 扫码入池（同一台服务器上的控制台）
-    #: 只监听本机即可，例如 http://127.0.0.1:8790
+    # 小小怪卡密：各实例独立 API 密钥，ID 严格区分大小写。
+    xxgkami_api_base: str = field(
+        default_factory=lambda: os.getenv("XY_XXGKAMI_API_BASE", DEFAULT_XXGKAMI_API_BASE).strip().rstrip("/")
+    )
+    xxgkami_instances: list[XXGKamiInstance] = field(
+        default_factory=lambda: parse_xxgkami_instances(os.getenv("XY_XXGKAMI_INSTANCES", ""))
+    )
+
+    @property
+    def xxgkami_ready(self) -> bool:
+        return bool(self.xxgkami_api_base and self.xxgkami_instances) and all(
+            re.fullmatch(r"[A-Za-z0-9]{16}", item.instance_id)
+            and re.fullmatch(r"[0-9a-fA-F]{32}", item.api_key)
+            for item in self.xxgkami_instances
+        )
+
+    # MiniDaily 专属链接：同机的 mdrd-webui 统一接口 /api/open/link
+    #: 面板「设置 → MiniDaily 专属链接」可改；默认指向本机 mdrd-webui
     minidaily_api_base: str = field(
         default_factory=lambda: os.getenv("XY_MINIDAILY_API_BASE", "http://127.0.0.1:8790").rstrip("/")
     )
-    #: MiniDailyReward 控制台令牌；只在本机 .env 保存，不回显
-    minidaily_token: str = field(
-        default_factory=lambda: os.getenv("XY_MINIDAILY_TOKEN", "").strip()
+    #: 面板设置页生成的 API 密钥（43 位）；只在本机 .env 保存，不回显
+    minidaily_api_key: str = field(
+        default_factory=lambda: os.getenv("XY_MINIDAILY_API_KEY", "").strip()
     )
 
     # 订单社交自动化：求小红花 / 提醒收货 / 自动评价
@@ -366,6 +424,35 @@ def apply_saved_k2018_config(values: dict[str, str]) -> None:
         settings.k2018_admin_password = str(values["k2018_admin_password"] or "")
 
 
+def xxgkami_ready() -> bool:
+    """小小怪地址与至少一个实例密钥是否已配齐。"""
+    return settings.xxgkami_ready
+
+
+def find_xxgkami_instance(instance_id: str) -> XXGKamiInstance | None:
+    """按原始 ID 查找，不进行大小写转换。"""
+    target = (instance_id or "").strip()
+    return next((item for item in settings.xxgkami_instances if item.instance_id == target), None)
+
+
+def apply_saved_xxgkami_config(values: dict[str, str]) -> None:
+    """面板使用单条 JSON 保存地址与完整实例列表，缺省保留环境配置。"""
+    if "xxgkami_config" not in values:
+        return
+    try:
+        config = json.loads(values["xxgkami_config"])
+    except (TypeError, ValueError):
+        return
+    if not isinstance(config, dict):
+        return
+    base = config.get("api_base")
+    rows = config.get("instances")
+    if not isinstance(base, str) or not isinstance(rows, list):
+        return
+    settings.xxgkami_api_base = base.strip().rstrip("/")
+    settings.xxgkami_instances = parse_xxgkami_instances(json.dumps(rows))
+
+
 def social_any_enabled() -> bool:
     """是否有任一订单社交自动化开关打开。"""
     return bool(
@@ -391,3 +478,19 @@ def apply_saved_social_config(values: dict[str, str]) -> None:
         settings.social_rate_content = str(values["social_rate_content"] or "").strip()
     if "social_since" in values:
         settings.social_since = str(values["social_since"] or "").strip()
+
+
+def apply_saved_minidaily_config(values: dict[str, str]) -> None:
+    """把面板保存的 MiniDaily 接入配置覆盖到当前 settings。
+
+    base / key 留空表示保持 .env 原值；面板只写非空值，避免一次误保存把可用配置清掉。
+    """
+    if "minidaily_api_base" in values:
+        settings.minidaily_api_base = str(values["minidaily_api_base"] or "").strip().rstrip("/")
+    if "minidaily_api_key" in values:
+        settings.minidaily_api_key = str(values["minidaily_api_key"] or "").strip()
+
+
+def minidaily_ready() -> bool:
+    """MiniDaily 专属链接是否已配置完整（地址 + API 密钥）。"""
+    return bool(settings.minidaily_api_base and settings.minidaily_api_key)

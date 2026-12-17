@@ -8,7 +8,7 @@ from typing import Any
 import httpx
 import pytest
 
-from app.account_pool import parse_accounts
+from app.account_pool import MAX_ACCOUNTS, parse_accounts
 from app.client import XianyuError
 from app.codec import IncomingMessage
 from app.config import settings
@@ -129,6 +129,21 @@ async def _seed_rule_and_accounts(db: Database) -> None:
     await db.save_rule(ACCOUNT_RULE)
     added, skipped = await db.add_accounts(ACCOUNTS, item_id="900052644277")
     assert (added, skipped) == (2, 0)
+
+
+def test_large_jsonl_import_respects_limit_and_keeps_late_errors():
+    rows = [
+        json.dumps({"uin": f"u{index}", "password": "p"})
+        for index in range(MAX_ACCOUNTS + 1)
+    ]
+    rows.append("{not-json")
+
+    parsed = parse_accounts("\n".join(rows))
+
+    assert len(parsed.accounts) == MAX_ACCOUNTS
+    assert parsed.accounts[-1]["uin"] == f"u{MAX_ACCOUNTS - 1}"
+    assert parsed.errors[0].startswith(f"第 {MAX_ACCOUNTS + 2} 行 JSON 解析失败")
+    assert parsed.errors[1] == f"超过单次导入上限 {MAX_ACCOUNTS} 条，后面的已忽略"
 
 
 def test_parse_json_wrapper_and_jsonl_and_text():

@@ -17,19 +17,25 @@ from typing import Annotated, Any
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from .account_pool import parse_accounts
 from .autoreply import KINDS, MATCH_TYPES
 from .config import (
     K2018Instance,
     apply_saved_k2018_config,
+    apply_saved_minidaily_config,
     apply_saved_social_config,
+    apply_saved_xxgkami_config,
     k2018_admin_ready,
     k2018_ready,
+    minidaily_ready,
     settings,
     social_any_enabled,
+    xxgkami_ready,
 )
 from .db import Database, now_iso
 from .memory import rss_mb
@@ -88,6 +94,19 @@ class K2018InstanceIn(BaseModel):
     software_id: str = Field(min_length=32, max_length=32)
 
 
+class XXGKamiInstanceIn(BaseModel):
+    """每个实例独立密钥；留空只能沿用同一 ID 的旧值。"""
+
+    name: str = Field(min_length=1, max_length=32)
+    instance_id: str = Field(min_length=1, max_length=64)
+    api_key: str = Field(default="", repr=False)
+
+
+class XXGKamiConfigIn(BaseModel):
+    api_base: str = Field(default="", max_length=200)
+    instances: list[XXGKamiInstanceIn] = Field(default_factory=list, max_length=20)
+
+
 class SocialConfigIn(BaseModel):
     """订单自动化开关与评价内容。"""
 
@@ -96,6 +115,14 @@ class SocialConfigIn(BaseModel):
     auto_rate: bool = False
     auto_receive_flower: bool = True
     rate_content: str = Field(default="", max_length=500)
+
+
+class MinidailyConfigIn(BaseModel):
+    """面板保存的 MiniDaily 专属链接接入配置；地址或密钥留空表示保持原值。"""
+
+    api_base: str = Field(default="", max_length=200)
+    api_key: str = Field(default="", max_length=200)
+    clear_key: bool = False
 
 
 class K2018ConfigIn(BaseModel):
@@ -118,13 +145,15 @@ class PriceTierIn(BaseModel):
     days: int = Field(ge=0, le=36500)
     #: 账号池模式：这一档每件发多少个账号；0 = 未配置，回退按订单件数
     accounts: int = Field(default=0, ge=0, le=10_000)
+    #: MiniDaily 吧唧赠送模式：这一档赠送的星级（0 = 不限）
+    star: int = Field(default=0, ge=0, le=5)
 
 
 class RuleIn(BaseModel):
     name: str = Field(min_length=1, max_length=64)
     item_id: str = Field(default="*", max_length=64)
     enabled: bool = True
-    mode: str = Field(default="text", pattern="^(text|card|upstream|minidaily|accounts)$")
+    mode: str = Field(default="text", pattern="^(text|card|upstream|xxgkami|minidaily|accounts)$")
     content: str = Field(default="", max_length=5000)
     auto_confirm: bool = False
     priority: int = 0
@@ -137,6 +166,21 @@ class RuleIn(BaseModel):
     days_per_cny: float = Field(default=1.0, gt=0, le=3650)
     #: 多规格商品：天卡/周卡/月卡各自的价格与天数；账号池模式用 accounts 表示每档账号数
     price_tiers: list[PriceTierIn] = Field(default_factory=list)
+    #: MiniDaily 专属链接：invite = 账号入池（天数走 duration_mode）/ gift = 吧唧赠送（用 star）
+    link_type: str = Field(default="invite", pattern="^(invite|gift)$")
+    #: gift 时的吧唧星级：0 = 不限，1~5 = 仅该星级
+    star: int = Field(default=0, ge=0, le=5)
+
+    @model_validator(mode="after")
+    def validate_xxgkami(self) -> RuleIn:
+        if self.mode == "xxgkami":
+            if not re.fullmatch(r"[A-Za-z0-9]{16}", self.software_id):
+                raise ValueError("小小怪实例 ID 必须是 16 位字母数字，区分大小写")
+            if self.fixed_days > 365 or any(tier.days > 365 for tier in self.price_tiers):
+                raise ValueError("小小怪时长仅支持 0（永久）或 1~365 天")
+            if self.duration_mode == "per_amount" and self.days_per_cny > 365:
+                raise ValueError("小小怪每元天数不能超过 365；最终订单时长也不能超过 365 天")
+        return self
 
 
 class ReplyRuleIn(BaseModel):
@@ -192,6 +236,24 @@ def k2018_view() -> dict[str, Any]:
     }
 
 
+def xxgkami_view() -> dict[str, Any]:
+    """只展示非敏感实例信息，不包含密钥。"""
+    return {
+        "ready": xxgkami_ready(),
+        "api_base": settings.xxgkami_api_base,
+        "instances": [
+            {
+                "name": item.name,
+                "instance_id": item.instance_id,
+                "software_id": item.instance_id,
+                "tail": item.tail,
+                "api_key_set": bool(item.api_key),
+            }
+            for item in settings.xxgkami_instances
+        ],
+    }
+
+
 def social_view() -> dict[str, Any]:
     """订单自动化开关（不包含任何凭据）。"""
     return {
@@ -201,6 +263,15 @@ def social_view() -> dict[str, Any]:
         "auto_receive_flower": bool(settings.social_auto_receive_flower),
         "rate_content": settings.social_rate_content,
         "since": settings.social_since,
+    }
+
+
+def minidaily_view() -> dict[str, Any]:
+    """MiniDaily 专属链接接入状态；只回显地址与是否已配密钥，不回显密钥本身。"""
+    return {
+        "ready": minidaily_ready(),
+        "api_base": settings.minidaily_api_base,
+        "api_key_set": bool(settings.minidaily_api_key),
     }
 
 
@@ -306,7 +377,11 @@ def create_app(db: Database | None = None, manager: WorkerManager | None = None)
         try:
             saved = await database.get_all_config()
             apply_saved_k2018_config({k: v for k, v in saved.items() if k.startswith("k2018_")})
+            apply_saved_xxgkami_config(saved)
             apply_saved_social_config({k: v for k, v in saved.items() if k.startswith("social_")})
+            apply_saved_minidaily_config(
+                {k: v for k, v in saved.items() if k.startswith("minidaily_")}
+            )
         except Exception as exc:  # pragma: no cover - 数据库异常时不阻塞启动
             logger.warning("读取 2018K 面板配置失败：%s", exc)
         mgr = manager or WorkerManager(database)
@@ -983,6 +1058,11 @@ def create_app(db: Database | None = None, manager: WorkerManager | None = None)
             k2018["health"] = health()
         else:
             k2018["health"] = {"ok": None, "error": "", "checked_at": 0.0, "instances": []}
+        xxgkami = xxgkami_view()
+        xxgkami_health = getattr(mgr(request), "xxgkami_health", None)
+        xxgkami["health"] = xxgkami_health() if xxgkami_health is not None else {
+            "ok": None, "error": "", "checked_at": 0.0, "instances": [],
+        }
         return {
             "dry_run": settings.dry_run,
             "auto_reply": {
@@ -991,7 +1071,9 @@ def create_app(db: Database | None = None, manager: WorkerManager | None = None)
             },
             "max_order_cny": settings.max_order_cny,
             "k2018": k2018,
+            "xxgkami": xxgkami,
             "social": social_view(),
+            "minidaily": minidaily_view(),
         }
 
     @app.post("/api/k2018/check", dependencies=guard)
@@ -1005,6 +1087,80 @@ def create_app(db: Database | None = None, manager: WorkerManager | None = None)
         if health is not None:
             return health()
         return {"ok": None, "error": "", "checked_at": 0.0, "instances": []}
+
+    @app.post("/api/xxgkami/check", dependencies=guard)
+    async def check_xxgkami_health(request: Request) -> dict[str, Any]:
+        """仅校验实例密钥与连接，不创建或核销卡密。"""
+        checker = getattr(mgr(request), "check_xxgkami_health", None)
+        if checker is not None:
+            return await checker()
+        health = getattr(mgr(request), "xxgkami_health", None)
+        return health() if health is not None else {
+            "ok": None, "error": "", "checked_at": 0.0, "instances": [],
+        }
+
+    @app.put("/api/config/xxgkami", dependencies=guard)
+    async def save_xxgkami_config(payload: XXGKamiConfigIn, request: Request) -> dict[str, Any]:
+        """先全量校验，再一次落库；空密钥只按相同实例 ID 保留。"""
+        base = payload.api_base.strip().rstrip("/") or settings.xxgkami_api_base
+        try:
+            parsed_base = urlsplit(base)
+            valid_base = (
+                parsed_base.scheme in {"http", "https"} and bool(parsed_base.hostname)
+                and not (parsed_base.username or parsed_base.password or parsed_base.query or parsed_base.fragment)
+            )
+        except ValueError:
+            valid_base = False
+        if not valid_base:
+            raise HTTPException(status_code=400, detail="小小怪地址必须是有效的 http(s) 地址，不能包含凭据或查询参数")
+        existing = {item.instance_id: item for item in settings.xxgkami_instances}
+        seen_names: set[str] = set()
+        seen_ids: set[str] = set()
+        rows: list[dict[str, str]] = []
+        for index, item in enumerate(payload.instances, 1):
+            name, instance_id = item.name.strip(), item.instance_id.strip()
+            if not name or name.casefold() in seen_names:
+                raise HTTPException(status_code=400, detail=f"第 {index} 条实例名称为空或重复")
+            if not re.fullmatch(r"[A-Za-z0-9]{16}", instance_id):
+                raise HTTPException(status_code=400, detail=f"第 {index} 条实例 ID 必须是 16 位字母数字，区分大小写")
+            if instance_id in seen_ids:
+                raise HTTPException(status_code=400, detail=f"第 {index} 条实例 ID 重复")
+            old = existing.get(instance_id)
+            api_key = item.api_key.strip() or (old.api_key if old else "")
+            if not re.fullmatch(r"[0-9a-fA-F]{32}", api_key):
+                raise HTTPException(status_code=400, detail=f"第 {index} 条实例需提供 32 位十六进制 API 密钥；新 ID 不能沿用旧 ID 的密钥")
+            seen_names.add(name.casefold())
+            seen_ids.add(instance_id)
+            rows.append({"name": name, "instance_id": instance_id, "api_key": api_key})
+        encoded = json.dumps({"api_base": base, "instances": rows}, ensure_ascii=False)
+        await database.set_config("xxgkami_config", encoded)
+        apply_saved_xxgkami_config({"xxgkami_config": encoded})
+        reload = getattr(mgr(request), "reload_xxgkami", None)
+        if reload is not None:
+            try:
+                await reload()
+            except Exception:
+                logger.error("小小怪配置已保存，但运行连接重载失败")
+                return {"ok": True, "reload_ok": False, "xxgkami": xxgkami_view()}
+        return {"ok": True, "reload_ok": True, "xxgkami": xxgkami_view()}
+
+    @app.put("/api/config/minidaily", dependencies=guard)
+    async def save_minidaily_config(payload: MinidailyConfigIn) -> dict[str, Any]:
+        """保存 MiniDaily 专属链接接入配置；地址/密钥留空表示保持原值。"""
+        base = (payload.api_base or "").strip().rstrip("/")
+        if base and not re.match(r"^https?://", base):
+            raise HTTPException(status_code=400, detail="MiniDaily 地址必须以 http:// 或 https:// 开头")
+        key = (payload.api_key or "").strip()
+        if key and len(key) < 16:
+            raise HTTPException(status_code=400, detail="API 密钥长度不对，请从面板设置页复制完整密钥")
+        values = {
+            "minidaily_api_base": base or settings.minidaily_api_base,
+            "minidaily_api_key": "" if payload.clear_key else (key or settings.minidaily_api_key),
+        }
+        for name, value in values.items():
+            await database.set_config(name, value)
+        apply_saved_minidaily_config(values)
+        return {"ok": True, "minidaily": minidaily_view()}
 
     @app.put("/api/config/social", dependencies=guard)
     async def save_social_config(payload: SocialConfigIn) -> dict[str, Any]:
@@ -1096,6 +1252,15 @@ def create_app(db: Database | None = None, manager: WorkerManager | None = None)
     @app.get("/api/status", dependencies=guard)
     async def worker_status(request: Request) -> list[dict[str, Any]]:
         return mgr(request).status()
+
+    @app.exception_handler(RequestValidationError)
+    async def config_validation_error(request: Request, exc: RequestValidationError) -> Response:
+        if request.url.path == "/api/config/xxgkami":
+            # Pydantic 默认会回显 input；列表/结构错误可能包含整条带密钥配置。
+            errors = [{"loc": error["loc"], "msg": error["msg"], "type": error["type"]}
+                      for error in exc.errors()]
+            return JSONResponse(status_code=422, content={"detail": errors})
+        return await request_validation_exception_handler(request, exc)
 
     @app.exception_handler(Exception)
     async def unhandled(request: Request, exc: Exception) -> JSONResponse:  # pragma: no cover

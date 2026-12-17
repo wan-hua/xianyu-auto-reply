@@ -263,26 +263,29 @@ curl -sI https://www.baidu.com | grep -i '^date:'
 
 ## 接 MiniDailyReward 扫码入池（可选新发货模式）
 
-MiniDailyReward 的控制台部署在同一台服务器时，xianyu-auto-reply 可以直接调用它的
-`POST /api/invites` 生成一次性入池邀请，把**邀请链接**发给买家。买家打开链接后自己填写
-迷你号/密码，MiniDailyReward 校验登录成功后按规则设定的天数入池。
+MiniDaily 专属链接由同机的 mdrd-webui 生成，xianyu-auto-reply 调它的统一接口
+`POST /api/open/link`（`X-API-Key` 鉴权）拿到链接后发给买家。同一个接口两种用途：
 
-- 二维码/链接由 MiniDailyReward 生成，**闲鱼只发文本链接，不发送二维码图片**；
-- 链接默认 **10 分钟有效、只能提交一次**；
-- 规则里的「二维码挂载天数」就是 MiniDailyReward 的 `days` 参数，填 **0 = 永久**；
-- 每个商品单独建规则；时长计算方式与 2018K 一样，支持「固定天数」「按商品规格」「按订单金额换算」。
+- `invite`：账号入池，买家打开链接填迷你号/密码，按规则设定的天数挂载；链接 **30 分钟一次性有效**；
+- `gift`：吧唧赠送，买家打开链接填迷你号、自选吧唧领取；链接 **24 小时有效**。
 
-`.env`：
+其它约定：
+
+- 链接由 mdrd-webui 生成，**闲鱼只发文本链接，不发送二维码图片**；
+- 入池的「挂载天数」就是接口的 `days`，填 **0 = 永久**；赠送的星级是 `star`，**0 = 不限**；
+- 每个商品单独建规则；入池时长计算方式与 2018K 一样，支持「固定天数」「按商品规格」「按订单金额换算」。
+
+`.env`（也可以直接在面板「设置 → MiniDaily专属链接」里改，面板保存的值优先）：
 
 ```bash
-# 同一台机器上的 MiniDailyReward 控制台
+# 同机的 mdrd-webui 统一接口地址
 XY_MINIDAILY_API_BASE=http://127.0.0.1:8790
-# 令牌在 /opt/miniworld/webui-token.txt，只写本机 .env，不要提交/回显
-XY_MINIDAILY_TOKEN=你的控制台令牌
+# 面板「设置」页生成的 API 密钥；只写本机 .env，不要提交/回显
+XY_MINIDAILY_API_KEY=你的API密钥
 ```
 
-规则弹窗选「MiniDaily 二维码（扫码入池）」，填挂载天数；保存后新订单会生成链接并发送。
-失败会记 `invite_failed`，详情里带 MiniDaily 返回的错误；已生成的邀请过期后自动失效，无需删卡。
+规则弹窗选「MiniDaily专属链接」，再选「链接用途」（账号入池 / 吧唧赠送）并填天数或星级；
+失败会记 `invite_failed`，详情里带 MiniDaily 返回的错误；已生成的链接过期后自动失效，无需删卡。
 
 ## 接账号池（专属链接发货）
 
@@ -338,7 +341,7 @@ XY_ACCOUNT_LINK_TTL_DAYS=10
 | 字段 | 说明 |
 | --- | --- |
 | 商品 ID | 目标商品 ID；`*` 为通配规则。有商品专属规则时优先用它 |
-| 模式 | `upstream` 2018K 卡密（推荐）；`minidaily` MiniDailyReward 扫码入池；`accounts` 账号池专属链接；`card` 本地卡密池；`text` 固定文案 |
+| 模式 | `upstream` 2018K 卡密（推荐）；`minidaily` MiniDaily专属链接（账号入池 / 吧唧赠送）；`accounts` 账号池专属链接；`card` 本地卡密池；`text` 固定文案 |
 | 发货文案 | 支持变量 `{card}` `{link}` `{qr_url}` `{buyer}` `{item_id}` `{order_id}` `{date}` `{amount}` `{days}` `{quantity}`（`{quota}` 作为 `{days}` 的别名保留；账号池模式 `{card}` 与 `{link}` 等价） |
 | 2018K 实例 | 上游模式必填：这条规则在哪个实例上建卡密（Miracles / MiraclesX64） |
 | 卡密时长 | 上游模式：默认「本商品固定天数」；多规格选「按商品规格」逐档设天数；也可选「每 1 元 = N 天」 |

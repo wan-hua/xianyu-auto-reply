@@ -273,6 +273,7 @@ class FakeMiniDailyClient:
 
     def __init__(self) -> None:
         self.calls: list[tuple[int, str]] = []
+        self.gifts: list[tuple[int, str]] = []
 
     async def create_invite(self, days: int, note: str = "") -> MiniDailyInvite:
         self.calls.append((days, note))
@@ -281,6 +282,17 @@ class FakeMiniDailyClient:
             url="https://scancode.miraclesplus.top/join?t=INVITE-TOKEN",
             days=days,
             expire_text="10-27 01:10:29",
+            ttl=1800,
+        )
+
+    async def create_gift(self, star: int = 0, note: str = "") -> MiniDailyInvite:
+        self.gifts.append((star, note))
+        return MiniDailyInvite(
+            token="GIFT-TOKEN",
+            url="https://scancode.miraclesplus.top/gift?t=GIFT-TOKEN",
+            kind="gift",
+            star=star,
+            ttl=86400,
         )
 
 
@@ -308,7 +320,32 @@ async def test_minidaily_invite_delivery(db, monkeypatch):
     orders = await db.list_orders()
     assert orders[0]["status"] == "delivered"
     assert orders[0]["card_code"] == "INVITE-TOKEN"
-    assert "MiniDaily 二维码" in orders[0]["detail"]
+    assert "MiniDaily 专属链接" in orders[0]["detail"]
+
+
+async def test_minidaily_gift_link_delivery(db, monkeypatch):
+    fake = FakeMiniDailyClient()
+    monkeypatch.setattr("app.runner.MiniDailyClient", lambda: fake)
+    await db.save_rule({
+        **UPSTREAM_RULE,
+        "mode": "minidaily",
+        "link_type": "gift",
+        "star": 3,
+        "content": "吧唧：{qr_url} 星级 {star}",
+    })
+    worker, _ = await build(db, FakeProvisioner())
+
+    await worker._on_frame(paid_frame())
+
+    assert fake.gifts == [(3, "买家小王#2503688126356636370")]
+    assert fake.calls == []
+    text = worker.client.sent[0][2]
+    assert "gift?t=GIFT-TOKEN" in text
+    assert "3★" in text
+    orders = await db.list_orders()
+    assert orders[0]["status"] == "delivered"
+    assert orders[0]["card_code"] == "GIFT-TOKEN"
+    assert "吧唧赠送" in orders[0]["detail"]
 
 
 async def test_minidaily_creates_one_invite_per_quantity(db, monkeypatch):
@@ -331,6 +368,35 @@ async def test_minidaily_creates_one_invite_per_quantity(db, monkeypatch):
     orders = await db.list_orders()
     assert orders[0]["quantity"] == 2
 
+
+async def test_minidaily_gift_uses_tier_star(db, monkeypatch):
+    fake = FakeMiniDailyClient()
+    monkeypatch.setattr("app.runner.MiniDailyClient", lambda: fake)
+    tiers = [
+        {"sku_id": "s1", "label": "1星", "price": 1.0, "days": 0, "star": 1},
+        {"sku_id": "s2", "label": "3星", "price": 5.0, "days": 0, "star": 3},
+        {"sku_id": "s3", "label": "5星", "price": 10.0, "days": 0, "star": 5},
+    ]
+    await db.save_rule({
+        **UPSTREAM_RULE,
+        "mode": "minidaily",
+        "link_type": "gift",
+        "star": 0,
+        "duration_mode": "tiers",
+        "price_tiers": tiers,
+        "content": "吧唧：{qr_url} 星级 {star}",
+    })
+    order = {"commonData": {"orderId": "2503688126356636370", "orderStatus": "待发货"},
+             "priceVO": {"actualPayFee": "5.00"}}
+    worker, _ = await build(db, FakeProvisioner(), order=order)
+
+    await worker._on_frame(paid_frame())
+
+    assert fake.gifts == [(3, "买家小王#2503688126356636370")]
+    assert fake.calls == []
+    orders = await db.list_orders()
+    assert orders[0]["status"] == "delivered"
+    assert "3★" in orders[0]["detail"]
 
 async def test_minidaily_invite_uses_tier_days(db, monkeypatch):
     fake = FakeMiniDailyClient()
