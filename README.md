@@ -216,7 +216,8 @@ max(1 元, 档位价 30%) 的一档；差太远会明确失败，不猜。
 | 2018K 建卡密失败 | 不发，记 `upstream_failed`（原因带 2018K 返回的 message） |
 | 确认发货失败（如 `ORDER_STATUS_ERROR`） | **不发送卡密**，记 `confirm_failed`；2018K 卡密尝试自动删除，删不掉则把卡密 ID 写进详情 |
 | 订单已发货（`ORDER_ALREADY_DELIVERY`） | 视为已发货，允许发送卡密，记 `delivered` |
-| 卡密建好了但闲鱼消息发不出去 | 记 `send_failed`；配了后台账号会自动删卡，没配则把卡密 ID 写进详情，人工删 |
+| 卡密建好了但闲鱼消息发不出去 | 明确未写入时记 `send_failed` 并回滚；写入结果未知时记 `send_unknown`，保留卡密/链接，禁止自动重试，需人工核对 |
+| 确认发货或发送过程中断 | 记 `confirm_unknown`，保留资源并阻止自动重放，需人工核对订单和消息状态 |
 
 事后查事故：
 
@@ -473,7 +474,6 @@ XY_ACCOUNT_LINK_TTL_DAYS=10
 | `XY_ADMIN_TOKEN` | 空 | 管理口令。设置后所有 `/api` 需带 `X-Admin-Token`（或 `Authorization: Bearer`）；页面可用 `?token=xxx` |
 | `XY_ADMIN_ALLOW_REMOTE` | `0` | **没配口令时的兜底**：默认只允许本机访问管理接口；改成 `1` 才会对外网放行（除非前面已经有反代鉴权，否则不要开） |
 | `XY_DELIVERY_COOLDOWN` | `600` | 同一订单的重复发货冷却秒数 |
-| `XY_SEND_RETRY` | `2` | 发送失败重试次数 |
 | `XY_DRY_RUN` | `0` | 只打日志不真发（也不会真的建 2018K 卡密） |
 | `XY_LOG_LEVEL` | `INFO` | 日志级别 |
 | `XY_LOG_FILE` | `./logs/server.log` | 日志文件（自动轮转）；留空只输出到控制台 |

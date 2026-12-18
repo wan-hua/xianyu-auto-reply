@@ -845,11 +845,13 @@ class Database:
                 return {"links": 0, "accounts": 0}
             placeholders = ",".join("?" for _ in tokens)
             cur = await conn.execute(
-                f"DELETE FROM account_pool WHERE link_token IN ({placeholders})", tokens
+                f"DELETE FROM account_pool WHERE link_token IN ({placeholders})",  # noqa: S608
+                tokens,
             )
             accounts = int(cur.rowcount or 0)
             await conn.execute(
-                f"DELETE FROM account_links WHERE token IN ({placeholders})", tokens
+                f"DELETE FROM account_links WHERE token IN ({placeholders})",  # noqa: S608
+                tokens,
             )
             await conn.commit()
         except Exception:
@@ -869,7 +871,7 @@ class Database:
     # ---------------------------------------------------------------- 订单
 
     async def delivered_order_exists(self, account_id: int, order_id: str | None) -> bool:
-        """已发货或小小怪已耐久预占的订单，不允许自动重放。
+        """已发货、发送中/结果未知、待人工处理或小小怪已耐久预占的订单，不允许自动重放。
 
         2018K 失败记录仍允许重试；小小怪没有幂等/查询建卡结果协议，
         处理中、未知、待人工处理状态必须先核对，不能再次建卡。
@@ -878,7 +880,9 @@ class Database:
             return False
         row = await self.fetch_one(
             "SELECT id FROM orders WHERE account_id = ? AND order_id = ? "
-            "AND status IN ('delivered', 'xxgkami_provisioning', 'xxgkami_unknown', 'xxgkami_manual')",
+            "AND status IN ('delivered', 'sending', 'send_unknown', 'confirm_unknown', "
+            "'confirmed_send_failed', 'resource_cleanup_failed', "
+            "'xxgkami_provisioning', 'xxgkami_unknown', 'xxgkami_manual')",
             (account_id, order_id),
         )
         return row is not None
@@ -905,11 +909,13 @@ class Database:
     #: 小小怪一旦预占，必须人工核对后才能解除；审计/其他路径不得降级。
     _XXGKAMI_BLOCKED = frozenset({
         "xxgkami_provisioning", "xxgkami_unknown", "xxgkami_manual",
+        "resource_cleanup_failed",
     })
 
-    #: mark_sending 不允许覆盖的状态：已经发出、结果未知，或正由另一条路径发送。
+    #: mark_sending 不允许覆盖的状态：已发出、结果需人工处理，或正由另一条路径发送。
     _SENDING_CLAIM_BLOCKED = frozenset({
-        "delivered", "sending", "send_unknown", "topup_unknown",
+        "delivered", "sending", "send_unknown", "confirm_unknown", "topup_unknown",
+        "confirmed_send_failed", "resource_cleanup_failed",
     }) | _XXGKAMI_BLOCKED
 
     async def mark_sending(
@@ -1018,10 +1024,37 @@ class Database:
                 previous_status = str(existing["status"] or "")
                 if (
                     previous_status == "delivered"
-                    and str(existing["detail"] or "").startswith("小小怪卡密；")
                     and update_fields.get("status", previous_status) != "delivered"
                 ):
-                    # 小小怪成功结果也不能被另一路迟到的失败/审计覆盖。
+                    # 任何已完成订单都不能被另一路迟到的失败/审计覆盖。
+                    await conn.rollback()
+                    return int(existing["id"])
+                if (
+                    previous_status == "sending"
+                    and update_fields.get("status", previous_status)
+                    not in {
+                        "sending", "send_failed", "confirm_failed", "send_unknown",
+                        "confirm_unknown", "confirmed_send_failed",
+                        "resource_cleanup_failed", "delivered",
+                    }
+                ):
+                    # 已认领的发货不能被迟到的 blocked/准备失败审计重新打开。
+                    await conn.rollback()
+                    return int(existing["id"])
+                if (
+                    previous_status in {"send_unknown", "confirm_unknown"}
+                    and update_fields.get("status", previous_status)
+                    not in {"send_unknown", "confirm_unknown", "delivered"}
+                ):
+                    # 发送/确认结果未知时不能被低可信审计降级并自动重试。
+                    await conn.rollback()
+                    return int(existing["id"])
+                if (
+                    previous_status in {"confirmed_send_failed", "resource_cleanup_failed"}
+                    and update_fields.get("status", previous_status)
+                    not in {previous_status, "delivered"}
+                ):
+                    # 需人工处理的订单只能由明确完成的 delivered 覆盖。
                     await conn.rollback()
                     return int(existing["id"])
                 if (

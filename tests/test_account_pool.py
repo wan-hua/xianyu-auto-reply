@@ -300,17 +300,40 @@ async def test_account_delivery_keeps_link_after_success(db: Database):
     assert "账号池链接" in str(orders[0]["detail"])
 
 
-async def test_account_send_failure_returns_accounts_to_pool(db: Database):
+async def test_account_ambiguous_send_keeps_link_and_blocks_replay(db: Database):
+    from app.client import SendOutcomeUnknown
+
+    await _seed_rule_and_accounts(db)
+    worker, account_id = await _worker(db)
+    worker.client.fail_send = False
+    async def unknown_send(chat_id, to_id, text):
+        raise SendOutcomeUnknown("连接在写入后断开")
+    worker.client.send_text_safe = unknown_send
+    msg = _message()
+    decision = await DeliveryEngine(db).decide_order(account_id, msg)
+
+    assert await worker._deliver(msg, decision) is False
+
+    assert len(await db.list_account_links()) == 1
+    assert len(await db.list_account_pool("assigned")) == 2
+    assert decision.account_token is None
+    assert (await db.list_orders(10))[0]["status"] == "send_unknown"
+    assert await db.delivered_order_exists(account_id, msg.order_id)
+
+
+async def test_account_send_failure_after_confirm_keeps_account_link_for_recovery(db: Database):
     await _seed_rule_and_accounts(db)
     worker, account_id = await _worker(db, fail_send=True)
     msg = _message()
     decision = await DeliveryEngine(db).decide_order(account_id, msg)
 
-    assert await worker._deliver_once_inner(msg, decision) is False
-    assert await db.list_account_links() == []
-    assert len(await db.list_account_pool("available")) == 2
-    orders = await db.list_orders(10)
-    assert orders[0]["status"] == "send_failed"
+    assert await worker._deliver(msg, decision) is False
+    assert len(await db.list_account_links()) == 1
+    assert len(await db.list_account_pool("assigned")) == 2
+    assert decision.account_token is None
+    row = (await db.list_orders(10))[0]
+    assert row["status"] == "confirmed_send_failed"
+    assert await db.delivered_order_exists(account_id, msg.order_id)
 
 
 async def test_account_render_failure_releases_accounts(db: Database, monkeypatch):

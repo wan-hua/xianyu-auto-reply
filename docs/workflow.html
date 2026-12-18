@@ -212,7 +212,10 @@
         </div>
         <ul style="margin-top:12px">
           <li><code>mark_sending</code> 认领失败：说明已发出或另一条路径正在发，本次直接中止并回滚刚创建的资源。</li>
-          <li>发送失败：<code>send_failed</code>，回滚卡密并记录；不会误标为已发货。</li>
+          <li>发送失败：明确未写入时记 <code>send_failed</code> 并回滚；结果未知时记 <code>send_unknown</code>，保留资源并禁止重试。</li>
+          <li><code>确认发货已成功但消息明确未发送</code>：记 <code>confirmed_send_failed</code>，保留资源并禁止重试，需人工补发/核对。</li>
+          <li>本地卡密/账号链接回滚失败：记 <code>resource_cleanup_failed</code>，禁止重试并要求人工清理。</li>
+          <li>确认或发送过程取消/中断：记 <code>confirm_unknown</code>，保留资源，需人工核对。</li>
           <li>发送成功：<code>mark_delivered</code> + 写 outgoing 消息流水。</li>
         </ul>
       </section>
@@ -223,7 +226,7 @@
         <h2>记录 · 面板 · 可观测</h2>
         <p class="hint">所有结果都能在后台追溯</p>
         <ul>
-          <li>订单状态：<code>sending</code> / <code>delivered</code> / <code>confirm_failed</code> / <code>send_failed</code> / <code>upstream_failed</code> / <code>invite_failed</code>。</li>
+          <li>订单状态：<code>sending</code> / <code>delivered</code> / <code>confirm_failed</code> / <code>confirm_unknown</code> / <code>confirmed_send_failed</code> / <code>resource_cleanup_failed</code> / <code>send_failed</code> / <code>send_unknown</code> / <code>upstream_failed</code> / <code>invite_failed</code>。</li>
           <li>消息流水、发货记录、账号连接状态、规则与卡密池都在面板查看；管理接口有 token / Host / CSRF / 限流保护。</li>
           <li>2018K 健康检查只在启动、保存配置、手动点击时执行，不做定时轮询；建卡失败只记订单级原因。</li>
           <li><code>ctl.py backup</code> 生成 SQLite 在线快照，<code>inspect-backup</code> 只读校验迁移包。</li>
@@ -249,6 +252,8 @@
           <span class="pill green">delivered 已发货</span>
           <span class="pill red">confirm_failed 确认失败</span>
           <span class="pill red">send_failed 发送失败</span>
+          <span class="pill red">confirmed_send_failed 确认成功但发送失败</span>
+          <span class="pill red">resource_cleanup_failed 资源回滚失败</span>
           <span class="pill amber">upstream_failed 建卡失败</span>
           <span class="pill amber">invite_failed 邀请失败</span>
           <span class="pill gray">blocked 鉴权拦截</span>

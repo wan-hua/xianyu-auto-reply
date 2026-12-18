@@ -68,6 +68,18 @@ def _as_dict_local(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _merge_order_payload(current: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """Merge overlapping order pages, preferring newer non-empty field values."""
+    merged = dict(current)
+    for key, value in incoming.items():
+        previous = merged.get(key)
+        if isinstance(previous, dict) and isinstance(value, dict):
+            merged[key] = _merge_order_payload(previous, value)
+        elif value not in (None, "", [], {}):
+            merged[key] = value
+    return merged
+
+
 def _b64_json_local(value: Any) -> dict[str, Any]:
     """base64 的 JSON 字符串 -> dict；解不开就空字典。"""
     if not isinstance(value, str) or not value:
@@ -223,6 +235,10 @@ def _pick_order(response: dict[str, Any], order_id: str) -> dict[str, Any] | Non
 
 class XianyuError(RuntimeError):
     """闲鱼接口调用失败。"""
+
+
+class SendOutcomeUnknown(XianyuError):
+    """消息写入可能已被平台接受，不能安全重试或撤销货物。"""
 
 
 class CookieExpired(XianyuError):
@@ -1131,49 +1147,119 @@ class XianyuClient:
         这是 IM 推送之外的兜底：订单推送丢了（断开、风控、版本变更），
         只要这里还能查到，就还能发货。
         """
-        payload = {
-            "pageNumber": 1,
-            "rowsPerPage": page_size,
-            "orderIds": "",
-            "queryCode": "ALL",
-            "orderSearchParam": "{}",
-        }
-        try:
-            resp = await self.mtop("mtop.taobao.idle.trade.merchant.sold.get", payload)
-        except XianyuError as exc:
-            logger.warning("拉订单列表失败：%s", exc)
-            return []
-
-        ret = " ".join(resp.get("ret", []))
-        if "SUCCESS" not in ret.upper():
-            logger.warning("订单列表返回异常：%s", ret)
-            return []
-
-        module = _as_dict_local((resp.get("data") or {}).get("module"))
-        items = module.get("items") or []
         pending: list[dict[str, Any]] = []
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            common = _as_dict_local(item.get("commonData"))
-            if str(common.get("orderStatus") or "") != "待发货":
-                continue
-            order_id = str(common.get("orderId") or "").strip()
-            if not order_id:
-                continue
-            buyer = _as_dict_local(item.get("buyerInfoVO"))
-            price = _as_dict_local(item.get("priceVO"))
-            pending.append({
-                "order_id": order_id,
-                "item_id": str(common.get("itemId") or "").strip(),
-                "buyer_id": str(buyer.get("buyerId") or "").strip(),
-                # 只认 buyerInfoVO 里的昵称，别把卖家名/商品标题当买家名
-                "buyer_name": buyer_nick_from_session(buyer),
-                "amount": price.get("totalPrice"),
-                "quantity": _order_quantity(item),
-                "raw": item,
-            })
-        return pending
+        pending_by_id: dict[str, dict[str, Any] | None] = {}
+        # The API can repeat a non-empty page instead of terminating.
+        last_page_signature: tuple[str, ...] | None = None
+        repeated_page_count = 0
+        page_number = 1
+        while True:
+            payload = {
+                "pageNumber": page_number,
+                "rowsPerPage": page_size,
+                "orderIds": "",
+                "queryCode": "ALL",
+                "orderSearchParam": "{}",
+            }
+            try:
+                resp = await self.mtop("mtop.taobao.idle.trade.merchant.sold.get", payload)
+            except Exception as exc:
+                logger.warning("拉订单列表失败：%s", exc)
+                return pending
+
+            if not isinstance(resp, dict):
+                logger.warning("订单列表第 %s 页响应格式异常", page_number)
+                return pending
+            raw_ret = resp.get("ret", [])
+            if isinstance(raw_ret, str):
+                ret_values = (raw_ret,)
+            elif isinstance(raw_ret, (list, tuple)) and all(
+                isinstance(value, str) for value in raw_ret
+            ):
+                ret_values = raw_ret
+            else:
+                logger.warning("订单列表第 %s 页 ret 格式异常", page_number)
+                return pending
+            ret = " ".join(ret_values)
+            if not any(
+                value.strip().upper() == "SUCCESS"
+                or value.strip().upper().startswith("SUCCESS::")
+                for value in ret_values
+            ):
+                logger.warning("订单列表返回异常：%s", ret)
+                return pending
+
+            if "data" not in resp or not isinstance(resp["data"], dict):
+                logger.warning("订单列表第 %s 页 data 格式异常", page_number)
+                return pending
+            raw_data = resp["data"]
+            if "module" not in raw_data or not isinstance(raw_data["module"], dict):
+                logger.warning("订单列表第 %s 页 module 格式异常", page_number)
+                return pending
+            module = _as_dict_local(raw_data["module"])
+            if "items" not in module:
+                logger.warning("订单列表第 %s 页 items 字段缺失", page_number)
+                return pending
+            items = module["items"]
+            if not isinstance(items, list):
+                logger.warning("订单列表第 %s 页数据格式异常", page_number)
+                return pending
+            if not items:
+                break
+            page_order_ids: list[str] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                common = _as_dict_local(item.get("commonData"))
+                order_id = str(common.get("orderId") or "").strip()
+                if order_id:
+                    page_order_ids.append(order_id)
+                if str(common.get("orderStatus") or "").strip() not in {
+                    "待发货", "等待卖家发货",
+                }:
+                    pending_by_id[order_id] = None
+                    continue
+                if not order_id:
+                    continue
+                buyer = _as_dict_local(item.get("buyerInfoVO"))
+                price = _as_dict_local(item.get("priceVO"))
+                if order_id in pending_by_id and pending_by_id[order_id] is None:
+                    continue
+                candidate = {
+                    "order_id": order_id,
+                    "item_id": str(common.get("itemId") or "").strip(),
+                    "buyer_id": str(buyer.get("buyerId") or "").strip(),
+                    # 只认 buyerInfoVO 里的昵称，别把卖家名/商品标题当买家名
+                    "buyer_name": buyer_nick_from_session(buyer),
+                    "amount": price.get("totalPrice"),
+                    "quantity": _order_quantity(item),
+                    "raw": item,
+                }
+                existing = pending_by_id.get(order_id)
+                if existing is None:
+                    pending_by_id[order_id] = candidate
+                    pending.append(candidate)
+                    continue
+                for key in ("item_id", "buyer_id", "buyer_name", "amount"):
+                    if not existing[key] and candidate[key]:
+                        existing[key] = candidate[key]
+                if existing["quantity"] == 1 and candidate["quantity"] != 1:
+                    existing["quantity"] = candidate["quantity"]
+                existing["raw"] = _merge_order_payload(existing["raw"], candidate["raw"])
+            page_signature = tuple(page_order_ids)
+            if page_signature == last_page_signature:
+                repeated_page_count += 1
+            else:
+                repeated_page_count = 0
+            if repeated_page_count >= 2:
+                logger.warning("订单列表第 %s 页连续重复，停止分页", page_number)
+                break
+            last_page_signature = page_signature
+            page_number += 1
+        return [
+            candidate for candidate in pending
+            if pending_by_id.get(candidate["order_id"]) is candidate
+        ]
 
     # ------------------------------------------------------- WebSocket
 
@@ -1408,20 +1494,16 @@ class XianyuClient:
         await ws.send(json.dumps(frame))
 
     async def send_text_safe(self, chat_id: str, to_id: str, text: str, retry: int | None = None) -> None:
-        """发送文本，失败自动重试（网络抖动很常见）。"""
-        attempts = settings.send_retry if retry is None else retry
-        last_error: Exception | None = None
-        for i in range(attempts + 1):
-            if self.websocket is None:
-                raise XianyuError("WebSocket 未连接，无法发送消息")
-            try:
-                await self.send_text(self.websocket, chat_id, to_id, text)
-                return
-            except Exception as exc:
-                last_error = exc
-                logger.warning("发送消息失败（第 %s 次）: %s", i + 1, exc)
-                await asyncio.sleep(1.5)
-        raise XianyuError(f"发送消息失败: {last_error}")
+        """发送文本；写入异常的结果不确定，不能自动重放。
+
+        ``retry`` 仅为兼容旧调用方保留，传输异常不再按次数重放。
+        """
+        if self.websocket is None:
+            raise XianyuError("WebSocket 未连接，无法发送消息")
+        try:
+            await self.send_text(self.websocket, chat_id, to_id, text)
+        except Exception as exc:
+            raise SendOutcomeUnknown("发送结果未知: " + str(exc)) from exc
 
 
 MessageHandler = Callable[[dict[str, Any]], Awaitable[None]]

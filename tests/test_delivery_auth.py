@@ -11,11 +11,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 
 import msgpack
+import pytest
 
+from app.codec import IncomingMessage
 from app.db import Database
 from app.engine import DeliveryEngine
 from app.runner import AccountWorker
@@ -209,8 +212,8 @@ async def test_dry_run_does_not_consume_card(db, monkeypatch):
     assert cards[0]["status"] == "available"
 
 
-async def test_create_chat_failure_releases_card(db):
-    """订单轮询那条路建会话失败，卡密要还回库存。"""
+async def test_create_chat_failure_releases_all_quantity_cards(db):
+    """订单轮询那条路建会话失败，多件订单的卡密都要还回库存。"""
     class BrokenChat(FakeClient):
         async def create_chat(self, to_id, item_id):
             from app.client import XianyuError
@@ -220,19 +223,296 @@ async def test_create_chat_failure_releases_card(db):
     account_id = await db.upsert_account("主号2", "unb=" + MY + "; _m_h5_tk=t")
     account = await db.get_account(account_id)
     await db.save_rule(dict(CARD_RULE))
-    await db.add_cards(["CARD-0002"], "*")
+    await db.add_cards(["CARD-0002", "CARD-0003"], "*")
     worker = AccountWorker(db, account, DeliveryEngine(db))
     worker.client = BrokenChat()
 
     ok = await worker._fulfil_order({
         "order_id": ORDER, "item_id": ITEM, "buyer_id": BUYER,
-        "buyer_name": "Ky酸酸酸", "raw": {},
+        "buyer_name": "Ky酸酸酸", "quantity": 2, "raw": {},
     })
 
     assert ok is False
     cards = {c["content"]: c for c in await db.list_cards()}
     assert cards["CARD-0002"]["status"] == "available"
+    assert cards["CARD-0003"]["status"] == "available"
     assert (await db.list_orders())[0]["status"] == "upstream_failed"
+
+
+async def test_post_send_order_record_failure_keeps_card_sold(db, monkeypatch):
+    """发货消息已成功但订单落盘失败时，不能把已发出的卡退回库存。"""
+    worker = await build(db, orders=[order()])
+    record_order = db.record_order
+
+    async def fail_delivered_record(**fields):
+        if fields.get("status") == "delivered":
+            raise OSError("simulated order write failure")
+        return await record_order(**fields)
+
+    monkeypatch.setattr(db, "record_order", fail_delivered_record)
+    await worker._on_frame(frame_with(card_payload(card=False, content_type=1)))
+
+    assert len(worker.client.sent) == 1
+    assert (await db.list_cards())[0]["status"] == "sold"
+    assert (await db.list_orders())[0]["status"] == "send_unknown"
+    assert await db.delivered_order_exists(worker.account_id, ORDER)
+
+
+async def test_ambiguous_send_keeps_card_sold(db):
+    """发送结果未知时保留卡密并阻止自动重试。"""
+    from app.client import SendOutcomeUnknown
+
+    class UnknownSend(FakeClient):
+        async def send_text_safe(self, chat_id, to_id, text):
+            raise SendOutcomeUnknown("连接在写入后断开")
+
+    worker = await build(db, orders=[order()])
+    worker.client = UnknownSend([order()])
+    await worker._on_frame(frame_with(card_payload(card=False, content_type=1)))
+
+    assert worker.client.sent == []
+    assert (await db.list_cards())[0]["status"] == "sold"
+    assert (await db.list_orders())[0]["status"] == "send_unknown"
+
+
+async def test_cancelled_send_is_kept_unknown(db):
+    """发送等待被取消时，不能把可能已写出的卡密退回库存。"""
+    class BlockingSend(FakeClient):
+        def __init__(self, orders=None):
+            super().__init__(orders)
+            self.started = asyncio.Event()
+            self.never = asyncio.Event()
+
+        async def send_text_safe(self, chat_id, to_id, text):
+            self.started.set()
+            await self.never.wait()
+
+    worker = await build(db, orders=[order()])
+    worker.client = BlockingSend([order()])
+    task = asyncio.create_task(worker._on_frame(frame_with(card_payload(card=False, content_type=1))))
+    await asyncio.wait_for(worker.client.started.wait(), timeout=3)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert (await db.list_cards())[0]["status"] == "sold"
+    assert (await db.list_orders())[0]["status"] == "send_unknown"
+
+
+async def test_confirmed_order_with_definite_send_failure_keeps_card(db):
+    from app.client import XianyuError
+
+    class DefiniteSendFailure(FakeClient):
+        async def send_text_safe(self, chat_id, to_id, text):
+            raise XianyuError("WebSocket 未连接")
+
+    worker = await build(
+        db, orders=[order()], rule={**CARD_RULE, "auto_confirm": True}
+    )
+    worker.client = DefiniteSendFailure([order()])
+    msg = IncomingMessage(
+        chat_id=CHAT, sender_id=BUYER, sender_name="Ky酸酸酸",
+        content="我已付款，等待你发货", item_id=ITEM, order_id=ORDER,
+        order_verified=True,
+    )
+
+    assert not await worker._deliver(msg, await worker.engine.decide(worker.account_id, msg))
+
+    assert worker.client.confirmed == [ORDER]
+    assert (await db.list_cards())[0]["status"] == "sold"
+    assert (await db.list_orders())[0]["status"] == "confirmed_send_failed"
+    assert await db.delivered_order_exists(worker.account_id, ORDER)
+
+
+async def test_cleanup_failure_blocks_order_replay(db, monkeypatch):
+    from app.client import XianyuError
+
+    class DefiniteSendFailure(FakeClient):
+        async def send_text_safe(self, chat_id, to_id, text):
+            raise XianyuError("发送失败")
+
+    async def fail_release(card_id):
+        raise OSError("SQLite release failure")
+
+    worker = await build(db, orders=[order()])
+    worker.client = DefiniteSendFailure([order()])
+    monkeypatch.setattr(db, "release_card", fail_release)
+    msg = IncomingMessage(
+        chat_id=CHAT, sender_id=BUYER, sender_name="Ky酸酸酸",
+        content="我已付款，等待你发货", item_id=ITEM, order_id=ORDER,
+        order_verified=True,
+    )
+
+    assert not await worker._deliver(msg, await worker.engine.decide(worker.account_id, msg))
+
+    assert (await db.list_cards())[0]["status"] == "sold"
+    assert (await db.list_orders())[0]["status"] == "resource_cleanup_failed"
+    assert await db.delivered_order_exists(worker.account_id, ORDER)
+    assert not await db.mark_sending(account_id=worker.account_id, order_id=ORDER)
+
+
+async def test_cleanup_failure_does_not_overwrite_another_sending_claim(db):
+    worker = await build(db, orders=[order()])
+    msg = IncomingMessage(
+        chat_id=CHAT, sender_id=BUYER, sender_name="Ky酸酸酸",
+        content="我已付款，等待你发货", item_id=ITEM, order_id=ORDER,
+        order_verified=True,
+    )
+    decision = await worker.engine.decide(worker.account_id, msg)
+    await db.record_order(account_id=worker.account_id, order_id=ORDER, status="sending")
+
+    await worker._mark_resource_cleanup_failed(msg, decision, ["卡密 1：release failed"])
+
+    row = (await db.list_orders())[0]
+    assert row["status"] == "sending"
+    assert "release failed" in row["detail"]
+
+
+async def test_claim_failure_before_commit_releases_leased_card(db, monkeypatch):
+    worker = await build(db, orders=[order()])
+    msg = IncomingMessage(
+        chat_id=CHAT, sender_id=BUYER, sender_name="Ky酸酸酸",
+        content="我已付款，等待你发货", item_id=ITEM, order_id=ORDER,
+        order_verified=True,
+    )
+    decision = await worker.engine.decide(worker.account_id, msg)
+
+    async def fail_before_commit(**fields):
+        raise OSError("database unavailable before claim")
+
+    monkeypatch.setattr(db, "mark_sending", fail_before_commit)
+    with pytest.raises(OSError, match="before claim"):
+        await worker._deliver(msg, decision)
+
+    assert (await db.list_cards())[0]["status"] == "available"
+    assert (await db.list_orders()) == []
+
+
+async def test_chat_resolution_exception_releases_leased_card(db):
+    class UnexpectedChatFailure(FakeClient):
+        async def create_chat(self, to_id, item_id):
+            raise RuntimeError("unexpected socket error")
+
+    worker = await build(db, orders=[order()])
+    worker.client = UnexpectedChatFailure([order()])
+
+    with pytest.raises(RuntimeError, match="unexpected socket error"):
+        await worker._fulfil_order({
+            "order_id": ORDER, "item_id": ITEM, "buyer_id": BUYER,
+            "buyer_name": "Ky酸酸酸", "quantity": 1, "raw": {},
+        })
+
+    assert (await db.list_cards())[0]["status"] == "available"
+    assert (await db.list_orders()) == []
+
+
+async def test_claim_commit_cancellation_preserves_leased_card(db, monkeypatch):
+    """SQLite 认领已提交但等待被取消时，不能回收仍受认领保护的卡。"""
+    worker = await build(db, orders=[order()])
+    msg = IncomingMessage(
+        chat_id=CHAT, sender_id=BUYER, sender_name="Ky酸酸酸",
+        content="我已付款，等待你发货", item_id=ITEM, order_id=ORDER,
+        order_verified=True,
+    )
+    decision = await worker.engine.decide(worker.account_id, msg)
+    mark_sending = db.mark_sending
+
+    async def cancel_after_commit(**fields):
+        claimed = await mark_sending(**fields)
+        if claimed:
+            raise asyncio.CancelledError()
+        return claimed
+
+    monkeypatch.setattr(db, "mark_sending", cancel_after_commit)
+    task = asyncio.create_task(worker._deliver(msg, decision))
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert worker.client.sent == []
+    assert (await db.list_cards())[0]["status"] == "sold"
+    assert (await db.list_orders())[0]["status"] == "send_unknown"
+    assert await db.delivered_order_exists(worker.account_id, ORDER)
+
+
+async def test_cancel_during_confirmation_keeps_claimed_card(db):
+    """确认请求结果未知时，保留卡密并停止自动重放。"""
+    class CancelOnConfirm(FakeClient):
+        async def confirm_shipping(self, order_id):
+            raise asyncio.CancelledError()
+
+    worker = await build(
+        db, orders=[order()], rule={**CARD_RULE, "auto_confirm": True}
+    )
+    worker.client = CancelOnConfirm([order()])
+    msg = IncomingMessage(
+        chat_id=CHAT, sender_id=BUYER, sender_name="Ky酸酸酸",
+        content="我已付款，等待你发货", item_id=ITEM, order_id=ORDER,
+        order_verified=True,
+    )
+    decision = await worker.engine.decide(worker.account_id, msg)
+    task = asyncio.create_task(worker._deliver(msg, decision))
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+    assert worker.client.sent == []
+    assert (await db.list_cards())[0]["status"] == "sold"
+    assert (await db.list_orders())[0]["status"] == "confirm_unknown"
+    assert await db.delivered_order_exists(worker.account_id, ORDER)
+
+
+async def test_cancel_after_confirm_keeps_resource_and_claim(db):
+    """平台确认已成功但消息发送中断，保留资源并标成结果未知。"""
+    class CancelAfterConfirm(FakeClient):
+        async def confirm_shipping(self, order_id):
+            return True, "SUCCESS"
+
+        async def send_text_safe(self, chat_id, to_id, text):
+            raise asyncio.CancelledError()
+
+    worker = await build(
+        db, orders=[order()], rule={**CARD_RULE, "auto_confirm": True}
+    )
+    worker.client = CancelAfterConfirm([order()])
+    msg = IncomingMessage(
+        chat_id=CHAT, sender_id=BUYER, sender_name="Ky酸酸酸",
+        content="我已付款，等待你发货", item_id=ITEM, order_id=ORDER,
+        order_verified=True,
+    )
+    decision = await worker.engine.decide(worker.account_id, msg)
+    task = asyncio.create_task(worker._deliver(msg, decision))
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+    assert worker.client.sent == []
+    assert (await db.list_cards())[0]["status"] == "sold"
+    assert (await db.list_orders())[0]["status"] == "send_unknown"
+    assert await db.delivered_order_exists(worker.account_id, ORDER)
+
+
+async def test_delivered_order_cannot_be_downgraded_by_late_failure(db):
+    account_id = await db.upsert_account("主号3", "unb=" + MY + "; _m_h5_tk=t")
+    await db.record_order(account_id=account_id, order_id=ORDER, status="delivered")
+
+    await db.record_order(
+        account_id=account_id, order_id=ORDER, status="blocked", detail="迟到的失败审计",
+    )
+
+    assert (await db.list_orders())[0]["status"] == "delivered"
+
+
+async def test_sending_order_cannot_be_reopened_by_late_failure(db):
+    account_id = await db.upsert_account("主号4", "unb=" + MY + "; _m_h5_tk=t")
+    await db.record_order(account_id=account_id, order_id=ORDER, status="sending")
+
+    await db.record_order(
+        account_id=account_id, order_id=ORDER, status="blocked", detail="迟到的拦截审计",
+    )
+
+    assert (await db.list_orders())[0]["status"] == "sending"
 
 
 # ---------------------------------------------------------------- 去重

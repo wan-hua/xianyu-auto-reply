@@ -301,9 +301,26 @@ async def test_unsent_cards_stay_recoverable_and_compensate_correct_provider(db,
     assert row["card_code"] == "CARD-1\nCARD-2"
     assert "CARD-1" in row["content"] and "CARD-2" in row["content"]
     assert "人工处理" in row["detail"]
-    assert provider.revoked == ["CARD-1", "CARD-2"]
+    assert provider.revoked == ([] if phase == "send" else ["CARD-1", "CARD-2"])
     assert legacy.revoked == replacement.revoked == []
     assert worker.client.sent == []
+    assert await db.delivered_order_exists(worker.account_id, ORDER_ID)
+
+
+async def test_ambiguous_send_transitions_xxgkami_claim_to_unknown(db):
+    from app.client import SendOutcomeUnknown
+
+    worker, provider, _ = await build(db)
+    worker.client.failure = SendOutcomeUnknown("连接在写入后断开")
+    msg = incoming()
+
+    assert not await worker._deliver(msg, await decision(worker, msg))
+
+    row = (await db.list_orders())[0]
+    assert row["status"] == "xxgkami_unknown"
+    assert "连接在写入后断开" in row["detail"]
+    assert row["card_code"] == "CARD-1"
+    assert provider.revoked == []
     assert await db.delivered_order_exists(worker.account_id, ORDER_ID)
 
 
@@ -379,7 +396,9 @@ async def test_late_failure_cannot_downgrade_successful_xxgkami_order(db, late_s
 
 async def test_legacy_send_failure_uses_captured_provider_during_reload(db):
     legacy = FakeProvider(check_claim=False)
-    worker, xxgkami, legacy = await build(db, legacy=legacy, rule={"mode": "upstream"})
+    worker, xxgkami, legacy = await build(
+        db, legacy=legacy, rule={"mode": "upstream", "auto_confirm": False}
+    )
     replacement = FakeProvider(check_claim=False)
     async def switch_legacy_provider():
         worker.provisioner = replacement
@@ -389,8 +408,8 @@ async def test_legacy_send_failure_uses_captured_provider_during_reload(db):
     assert not await worker._deliver(msg, await decision(worker, msg))
     assert legacy.revoked == ["CARD-1"]
     assert replacement.revoked == xxgkami.revoked == []
-    assert (await db.list_orders())[0]["status"] == "send_failed"
-    assert not await db.delivered_order_exists(worker.account_id, ORDER_ID)
+    assert (await db.list_orders())[0]["status"] == "resource_cleanup_failed"
+    assert await db.delivered_order_exists(worker.account_id, ORDER_ID)
 
 async def test_concurrent_late_lookup_failure_cannot_clear_delivered_claim(db, monkeypatch):
     worker, provider, legacy = await build(db, rule={"duration_mode": "per_amount"})

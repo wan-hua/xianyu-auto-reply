@@ -142,8 +142,12 @@ sequenceDiagram
             W->>DB: 记 confirm_failed（不发送）
         end
         opt 确认后发送失败
-            W->>UP: 回滚卡密（可删时）
-            W->>DB: 记 send_failed
+            alt 明确未写入
+                W->>UP: 回滚卡密（可删时）
+                W->>DB: 记 send_failed
+            else 写入结果未知
+                W->>DB: 保留资源并记 send_unknown，禁止自动重试
+            end
         end
     end
 ```
@@ -161,7 +165,7 @@ sequenceDiagram
 | 自动回复 | `app/autoreply.py`、`_maybe_auto_reply()` | 商品 / 关键词匹配；系统交易消息强制跳过；冷却与会话去重 |
 | 发货决策 | `DeliveryEngine.decide()` / `decide_order()` | **所有付款触发都核实订单**；系统卡片不绕过；`delivered` 去重、规则匹配、卡密出库 |
 | 发货执行 | `_deliver_once_inner()` | 建卡 / 邀请 / 卡池 / 文案；`mark_sending` 原子认领；**先确认发货，成功后才发送** |
-| 异常回滚 | 同上 | `confirm_failed` 不发卡；`send_failed` 回滚；`upstream_failed` / `invite_failed` 明确终态 |
+| 异常回滚 | 同上 | `confirm_failed` 不发卡；明确未写入的 `send_failed` 回滚；结果未知的 `send_unknown` 保留资源并禁止自动重试；`upstream_failed` / `invite_failed` 明确终态 |
 | 订单兜底 | `_order_poll_loop()` | 默认 30 秒拉待发货；推送唤醒；多单并发；原子认领 + 已发货去重 |
 | 社交自动化 | `app/social.py`、`_handle_social_event()` | 送花自动领取；发货提醒/求花；确认收货求花/好评；按订单去重 |
 | 面板与数据 | `app/web.py`、`app/db.py` | 规则、订单、消息、账号、2018K 配置、健康检查 |
@@ -174,7 +178,13 @@ sequenceDiagram
 | `sending` | 已原子认领，正在确认/发送；进程中断时保留为结果未知 |
 | `delivered` | 卡密/文案已成功发送 |
 | `confirm_failed` | 确认发货失败，**未发送卡密**；2018K 卡密尝试撤销 |
-| `send_failed` | 确认后发送失败；卡密回滚或保留卡密 ID 供人工处理 |
+| `confirmed_send_failed` | 平台确认已发货但消息明确未发送；保留资源并禁止自动重放，需人工补发/核对 |
+| `resource_cleanup_failed` | 本地卡密/账号链接回滚失败；禁止自动重放，需人工清理 |
+| `send_failed` | 确认后明确未写入；卡密回滚或保留卡密 ID 供人工处理 |
+| `send_unknown` | 发送写入结果未知；保留卡密/链接并禁止自动重试，需人工核对 |
+| `confirm_unknown` | 确认发货请求或已确认后流程中断；保留资源并禁止自动重放，需人工核对 |
+| `confirmed_send_failed` | 平台确认已发货但消息明确未发送；保留资源并禁止自动重放，需人工补发/核对 |
+| `resource_cleanup_failed` | 本地卡密/账号链接回滚失败；禁止自动重放，需人工清理 |
 | `upstream_failed` | 2018K 建卡或金额/实例校验失败 |
 | `invite_failed` | MiniDaily 邀请生成失败 |
 | `blocked` | 付款触发但订单核实未通过 |

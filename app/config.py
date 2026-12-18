@@ -230,7 +230,6 @@ class Settings:
 
     # 发货行为
     delivery_cooldown: int = field(default_factory=lambda: _int("XY_DELIVERY_COOLDOWN", 600))
-    send_retry: int = field(default_factory=lambda: _int("XY_SEND_RETRY", 2))
     dry_run: bool = field(default_factory=lambda: _bool("XY_DRY_RUN", False))
 
     # 上游联动 2018K 卡密验证平台（按订单金额换成天数卡密）

@@ -41,6 +41,18 @@ class Decision:
     #: 订单购买件数；2018K/MiniDaily/卡密池都按它准备多份
     quantity: int = 1
     auto_confirm: bool = False
+    #: 平台已接受发货消息；后续落盘异常不能回收已发出的库存
+    message_sent: bool = False
+    #: 平台写入结果未知；资源必须保留，订单禁止自动重试
+    send_outcome_unknown: bool = False
+    #: 订单已持久认领；后续中断不能把资源当作从未发货而回收
+    claim_succeeded: bool = False
+    #: 已开始调用确认发货；异常时平台状态可能已改变
+    confirm_attempted: bool = False
+    #: 确认发货已返回成功或已发货
+    confirm_succeeded: bool = False
+    #: 已开始写入聊天消息；异常时消息可能已被平台接受
+    send_attempted: bool = False
 
     @property
     def should_deliver(self) -> bool:

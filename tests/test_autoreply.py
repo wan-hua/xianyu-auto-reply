@@ -302,6 +302,30 @@ async def test_worker_does_not_record_hit_when_send_fails(db, fast_reply):
     assert await db.fetch_one("SELECT id FROM reply_hits") is None
 
 
+async def test_worker_records_hit_when_send_outcome_is_unknown(db, fast_reply):
+    from app.client import SendOutcomeUnknown
+
+    class UnknownReplyClient(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.attempts = 0
+
+        async def send_text_safe(self, chat_id, to_id, text):
+            self.attempts += 1
+            raise SendOutcomeUnknown("连接在写入后断开")
+
+    worker = await build_worker(db)
+    worker.client = UnknownReplyClient()
+    await save_reply_rule(db, kind="item", once_per_chat=True)
+    msg = make_message()
+
+    await await_reply(worker, msg)
+    await await_reply(worker, msg)
+
+    assert worker.client.attempts == 1
+    assert await db.fetch_one("SELECT id FROM reply_hits") is not None
+
+
 def frame_with(payload) -> str:
     import base64
     import json

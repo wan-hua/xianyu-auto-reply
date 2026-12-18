@@ -4,9 +4,9 @@ from __future__ import annotations
 from unittest.mock import AsyncMock
 
 import pytest
+from test_upstream import UPSTREAM_RULE, FakeMiniDailyClient, FakeProvisioner, build, paid_frame
 
 from app.runner import _pick_gift_tier
-from test_upstream import FakeMiniDailyClient, FakeProvisioner, UPSTREAM_RULE, build, paid_frame
 
 TIERS = [
     {"sku_id": f"sku-{star}", "label": str(star), "price": 0.01 if star < 4 else float(star),
@@ -99,7 +99,7 @@ def test_gift_spec_matching_handles_aliases_and_normalization():
     assert _pick_gift_tier(TIERS, order, 0.01)["star"] == 3
 
 def test_gift_duplicate_specs_and_price_ties_are_rejected():
-    duplicated = TIERS + [dict(TIERS[2])]
+    duplicated = [*TIERS, dict(TIERS[2])]
     assert _pick_gift_tier(duplicated, make_order(source="sku"), 0.01) is None
     assert _pick_gift_tier(duplicated, make_order(), 0.01) is None
     assert _pick_gift_tier([TIERS[3], TIERS[4]], None, 4.5) is None

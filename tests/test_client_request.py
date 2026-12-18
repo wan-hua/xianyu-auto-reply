@@ -13,7 +13,7 @@ import json
 
 import pytest
 
-from app.client import XianyuClient, XianyuError
+from app.client import SendOutcomeUnknown, XianyuClient, XianyuError
 
 
 class FakeWS:
@@ -116,3 +116,284 @@ async def test_send_text_carries_sid():
     client.sid = "sid-xyz"
     await client.send_text(client.websocket, "68100583197", "2207359323701", "hi")
     assert client.websocket.sent[0]["headers"]["sid"] == "sid-xyz"
+
+
+async def test_send_text_safe_marks_transport_result_unknown():
+    client = make_client()
+
+    async def fail_send(payload):
+        raise OSError("socket closed after write")
+
+    client.websocket.send = fail_send
+    with pytest.raises(SendOutcomeUnknown):
+        await client.send_text_safe("chat", "buyer", "hello")
+
+
+async def test_list_pending_orders_fetches_pages_and_deduplicates(monkeypatch):
+    client = make_client()
+    first = {
+        "commonData": {"orderId": "1", "itemId": "item-1", "orderStatus": "待发货"},
+        "buyerInfoVO": {"buyerId": "buyer-1", "userNick": "Buyer 1"},
+        "priceVO": {"totalPrice": "3.50", "buyNum": 2},
+    }
+    closed = {"commonData": {"orderId": "closed", "orderStatus": "已发货"}}
+    last = {
+        "commonData": {"orderId": "2", "itemId": "item-2", "orderStatus": "待发货"},
+        "buyerInfoVO": {"buyerId": "buyer-2", "userNick": "Buyer 2"},
+        "priceVO": {"totalPrice": "5.00", "buyNum": 1},
+    }
+    pages = [
+        [first, closed],
+        [first, last],
+        [],
+    ]
+    requests = []
+
+    async def fake_mtop(api, data):
+        requests.append((api, data.copy()))
+        return {"ret": ["SUCCESS::调用成功"], "data": {"module": {"items": pages[data["pageNumber"] - 1]}}}
+
+    monkeypatch.setattr(client, "mtop", fake_mtop)
+
+    orders = await client.list_pending_orders(page_size=2)
+
+    assert [order["order_id"] for order in orders] == ["1", "2"]
+    assert orders[0] == {
+        "order_id": "1",
+        "item_id": "item-1",
+        "buyer_id": "buyer-1",
+        "buyer_name": "Buyer 1",
+        "amount": "3.50",
+        "quantity": 2,
+        "raw": first,
+    }
+    assert [data["pageNumber"] for _, data in requests] == [1, 2, 3]
+    assert all(data["rowsPerPage"] == 2 for _, data in requests)
+    assert all(api == "mtop.taobao.idle.trade.merchant.sold.get" for api, _ in requests)
+
+
+@pytest.mark.parametrize("failure", ["exception", "ret", "items", "transport", "substring-ret"])
+async def test_list_pending_orders_preserves_orders_when_later_page_fails(monkeypatch, failure):
+    client = make_client()
+    calls = []
+    first_item = {"commonData": {"orderId": "1", "orderStatus": "待发货"}}
+
+    async def fake_mtop(api, data):
+        calls.append(data["pageNumber"])
+        if data["pageNumber"] == 1:
+            return {"ret": ["SUCCESS"], "data": {"module": {"items": [first_item]}}}
+        if failure == "exception":
+            raise XianyuError("page 2 failed")
+        if failure == "transport":
+            raise OSError("page 2 transport failed")
+        if failure == "ret":
+            return {"ret": ["FAIL::page 2 failed"], "data": {"module": {"items": []}}}
+        if failure == "substring-ret":
+            return {
+                "ret": ["FAIL::NOT_SUCCESS"],
+                "data": {"module": {"items": [{"commonData": {
+                    "orderId": "stale", "orderStatus": "待发货",
+                }}]}},
+            }
+        return {"ret": ["SUCCESS"], "data": {"module": {"items": 0}}}
+
+    monkeypatch.setattr(client, "mtop", fake_mtop)
+
+    orders = await client.list_pending_orders()
+
+    assert [order["order_id"] for order in orders] == ["1"]
+    assert calls == [1, 2]
+
+
+async def test_list_pending_orders_merges_richer_duplicate(monkeypatch):
+    client = make_client()
+    incomplete = {"commonData": {"orderId": "1", "orderStatus": "待发货"}}
+    complete = {
+        "commonData": {"orderId": "1", "itemId": "item-1", "orderStatus": "待发货"},
+        "buyerInfoVO": {"buyerId": "buyer-1", "userNick": "Buyer 1"},
+        "priceVO": {"totalPrice": "3.50", "buyNum": 2},
+    }
+    pages = [[incomplete], [complete], []]
+
+    async def fake_mtop(api, data):
+        return {"ret": ["SUCCESS"], "data": {"module": {"items": pages[data["pageNumber"] - 1]}}}
+
+    monkeypatch.setattr(client, "mtop", fake_mtop)
+
+    assert await client.list_pending_orders() == [
+        {
+            "order_id": "1",
+            "item_id": "item-1",
+            "buyer_id": "buyer-1",
+            "buyer_name": "Buyer 1",
+            "amount": "3.50",
+            "quantity": 2,
+            "raw": complete,
+        }
+    ]
+
+
+async def test_list_pending_orders_fetches_beyond_one_hundred_pages(monkeypatch):
+    client = make_client()
+    calls = []
+
+    async def fake_mtop(api, data):
+        page = data["pageNumber"]
+        calls.append(page)
+        items = [] if page == 106 else [{"commonData": {
+            "orderId": str(page), "orderStatus": "待发货",
+        }}]
+        return {"ret": ["SUCCESS"], "data": {"module": {"items": items}}}
+
+    monkeypatch.setattr(client, "mtop", fake_mtop)
+
+    orders = await client.list_pending_orders()
+
+    assert len(orders) == 105
+    assert calls == list(range(1, 107))
+
+
+async def test_list_pending_orders_continues_after_overlapping_page(monkeypatch):
+    client = make_client()
+    first = {"commonData": {"orderId": "1", "orderStatus": "待发货"}}
+    second = {"commonData": {"orderId": "2", "orderStatus": "待发货"}}
+    third = {"commonData": {"orderId": "3", "orderStatus": "待发货"}}
+    pages = [[first, second], [first], [third], []]
+    calls = []
+
+    async def fake_mtop(api, data):
+        calls.append(data["pageNumber"])
+        return {"ret": ["SUCCESS"], "data": {"module": {"items": pages[data["pageNumber"] - 1]}}}
+
+    monkeypatch.setattr(client, "mtop", fake_mtop)
+
+    orders = await client.list_pending_orders()
+
+    assert [order["order_id"] for order in orders] == ["1", "2", "3"]
+    assert calls == [1, 2, 3, 4]
+
+
+async def test_list_pending_orders_stops_when_page_repeats(monkeypatch):
+    client = make_client()
+    item = {"commonData": {"orderStatus": "已发货"}}
+    calls = []
+
+    async def fake_mtop(api, data):
+        calls.append(data["pageNumber"])
+        return {"ret": ["SUCCESS"], "data": {"module": {"items": [item]}}}
+
+    monkeypatch.setattr(client, "mtop", fake_mtop)
+
+    assert await client.list_pending_orders() == []
+    assert calls == [1, 2, 3]
+
+
+async def test_list_pending_orders_reconciles_duplicate_status(monkeypatch):
+    client = make_client()
+    pending = {"commonData": {"orderId": "1", "orderStatus": "待发货"}}
+    shipped = {"commonData": {"orderId": "1", "orderStatus": "已发货"}}
+    pages = [[pending], [shipped], []]
+
+    async def fake_mtop(api, data):
+        return {"ret": ["SUCCESS"], "data": {"module": {"items": pages[data["pageNumber"] - 1]}}}
+
+    monkeypatch.setattr(client, "mtop", fake_mtop)
+
+    assert await client.list_pending_orders() == []
+
+
+async def test_list_pending_orders_does_not_restore_pending_after_shipped_duplicate(monkeypatch):
+    client = make_client()
+    shipped = {"commonData": {"orderId": "1", "orderStatus": "已发货"}}
+    stale_pending = {"commonData": {"orderId": "1", "orderStatus": "待发货"}}
+    pages = [[shipped], [stale_pending], []]
+
+    async def fake_mtop(api, data):
+        return {"ret": ["SUCCESS"], "data": {"module": {"items": pages[data["pageNumber"] - 1]}}}
+
+    monkeypatch.setattr(client, "mtop", fake_mtop)
+
+    assert await client.list_pending_orders() == []
+
+
+async def test_list_pending_orders_normalizes_status_and_merges_raw_fields(monkeypatch):
+    client = make_client()
+    first = {
+        "commonData": {"orderId": "1", "orderStatus": "待发货 "},
+        "unrelatedMetadata": "x" * 1000,
+    }
+    duplicate = {
+        "commonData": {"orderId": "1", "orderStatus": "待发货"},
+        "itemVO": {"skuId": "sku-1"},
+    }
+    pages = [[first], [duplicate], []]
+
+    async def fake_mtop(api, data):
+        return {"ret": ["SUCCESS"], "data": {"module": {"items": pages[data["pageNumber"] - 1]}}}
+
+    monkeypatch.setattr(client, "mtop", fake_mtop)
+
+    orders = await client.list_pending_orders()
+
+    assert len(orders) == 1
+    assert orders[0]["raw"]["itemVO"]["skuId"] == "sku-1"
+
+
+async def test_list_pending_orders_continues_after_idless_page(monkeypatch):
+    client = make_client()
+    pages = [
+        [{"commonData": {"orderStatus": "已发货"}}],
+        [{"commonData": {"orderId": "later", "orderStatus": "等待卖家发货"}}],
+        [],
+    ]
+    calls = []
+
+    async def fake_mtop(api, data):
+        calls.append(data["pageNumber"])
+        return {"ret": ["SUCCESS"], "data": {"module": {"items": pages[data["pageNumber"] - 1]}}}
+
+    monkeypatch.setattr(client, "mtop", fake_mtop)
+
+    orders = await client.list_pending_orders()
+
+    assert [order["order_id"] for order in orders] == ["later"]
+    assert calls == [1, 2, 3]
+
+
+@pytest.mark.parametrize("response", [
+    {"ret": None, "data": {"module": {"items": []}}},
+    {"ret": ["SUCCESS"], "data": []},
+    {"ret": ["SUCCESS"], "data": False},
+    {"ret": ["SUCCESS"], "data": {"module": []}},
+    {"ret": ["SUCCESS"], "data": {"module": False}},
+    {"ret": ["SUCCESS"], "data": {}},
+    {"ret": ["SUCCESS"], "data": {"module": {}}},
+    {"ret": ["SUCCESS"]},
+])
+async def test_list_pending_orders_rejects_malformed_response(monkeypatch, response):
+    client = make_client()
+    calls = []
+    first = {"commonData": {"orderId": "1", "orderStatus": "待发货"}}
+
+    async def fake_mtop(api, data):
+        calls.append(data["pageNumber"])
+        if data["pageNumber"] == 1:
+            return {"ret": ["SUCCESS"], "data": {"module": {"items": [first]}}}
+        return response
+
+    monkeypatch.setattr(client, "mtop", fake_mtop)
+
+    assert [order["order_id"] for order in await client.list_pending_orders()] == ["1"]
+    assert calls == [1, 2]
+
+
+@pytest.mark.parametrize("items", [1, "malformed", {"orderId": "1"}, {}, 0, "", False, None])
+async def test_list_pending_orders_rejects_non_list_items(monkeypatch, items):
+    client = make_client()
+
+    async def fake_mtop(api, data):
+        return {"ret": ["SUCCESS"], "data": {"module": {"items": items}}}
+
+    monkeypatch.setattr(client, "mtop", fake_mtop)
+
+    assert await client.list_pending_orders() == []
