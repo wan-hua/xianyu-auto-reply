@@ -110,6 +110,17 @@ async def test_social_action_payloads(monkeypatch):
     assert receive_version == "1.0"
 
 
+async def test_social_action_rejection_does_not_match_success_substring(monkeypatch):
+    client = XianyuClient("unb=1; _m_h5_tk=abc_1")
+
+    async def fake_mtop(api: str, data: dict[str, Any], version: str = "1.0") -> dict[str, Any]:
+        return {"ret": ["FAIL::NOT_SUCCESS"]}
+
+    monkeypatch.setattr(client, "mtop", fake_mtop)
+
+    assert await client.remind_receipt("o1") == (False, "FAIL::NOT_SUCCESS")
+
+
 def test_social_event_classifier():
     assert social_event("[卡片消息]\n去查看\n买家已确认收货，交易成功", True) == "confirmed"
     assert social_event("你人真不错，送你闲鱼小红花\n立即收下", True) == "received_flower"

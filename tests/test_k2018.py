@@ -8,8 +8,19 @@ import httpx
 import pytest
 
 from app.config import K2018Instance, settings
-from app.k2018 import K2018AdminClient, K2018Card, K2018Client, K2018Error
-from app.upstream import Provisioned, Provisioner, UpstreamError
+from app.k2018 import (
+    K2018AdminClient,
+    K2018Card,
+    K2018Client,
+    K2018Error,
+    K2018OutcomeUnknown,
+)
+from app.upstream import (
+    Provisioned,
+    Provisioner,
+    UpstreamError,
+    UpstreamOutcomeUnknown,
+)
 
 OPENID = "656BCE7D7B384CD5A39C524E3655AA3F"
 SID = "B4ADC92FDF7240398D8A80A4176C80BD"
@@ -78,6 +89,36 @@ async def test_create_card_reads_gbk_error_message():
     with pytest.raises(K2018Error) as exc:
         await client.create_card(SID, days=1, remark="x")
     assert "卡密信息不能为空" in str(exc.value)
+    await client.close()
+
+
+async def test_create_card_timeout_is_an_unknown_outcome():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("response timed out", request=request)
+
+    client = make_client(handler)
+    with pytest.raises(K2018OutcomeUnknown):
+        await client.create_card(SID, days=1, remark="x")
+    await client.close()
+
+
+async def test_create_card_malformed_success_response_is_unknown():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"not json")
+
+    client = make_client(handler)
+    with pytest.raises(K2018OutcomeUnknown):
+        await client.create_card(SID, days=1, remark="x")
+    await client.close()
+
+
+async def test_create_card_success_without_id_is_unknown():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"success": True, "data": None})
+
+    client = make_client(handler)
+    with pytest.raises(K2018OutcomeUnknown):
+        await client.create_card(SID, days=1, remark="x")
     await client.close()
 
 
@@ -194,6 +235,20 @@ async def test_create_card_failure_does_not_mark_connection_unhealthy(monkeypatc
         await provisioner.provision(SID, 1, "买家#1", username="买家")
     assert provisioner.health()["ok"] is True
     assert provisioner.health()["error"] == ""
+
+
+async def test_provisioner_preserves_unknown_create_outcome(monkeypatch):
+    class UnknownCreate(FakeK2018):
+        async def create_card(self, software_id: str, *, days: int, remark: str) -> K2018Card:
+            raise K2018OutcomeUnknown("创建请求超时")
+
+    monkeypatch.setattr(settings, "k2018_instances", [K2018Instance("Miracles", SID)])
+    provisioner = Provisioner(
+        client=UnknownCreate(), enable_admin=False  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(UpstreamOutcomeUnknown, match="创建请求超时"):
+        await provisioner.provision(SID, 1, "买家#1", username="买家")
 
 
 async def test_provisioner_uses_configured_instance(monkeypatch):

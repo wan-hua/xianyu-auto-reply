@@ -190,7 +190,7 @@
         </div>
         <ul style="margin-top:12px">
           <li>内容准备好后先做 <code>mark_sending</code> 数据库原子认领；IM 推送和订单轮询只能有一个成功。</li>
-          <li>上游失败：<code>upstream_failed</code>；MiniDaily 失败：<code>invite_failed</code>。</li>
+          <li>2018K 明确建卡失败：<code>upstream_failed</code>；请求超时、坏响应或结果不明：<code>upstream_unknown</code>，禁止自动重试并需人工核对；MiniDaily 失败：<code>invite_failed</code>。</li>
           <li>本地卡池出库即锁定，发送失败会退回库存。</li>
         </ul>
       </section>
@@ -206,16 +206,16 @@
             <p>调用 <code>confirm_shipping</code> 成功，或返回 <code>ORDER_ALREADY_DELIVERY</code>；发送卡密/文案，记 <code>delivered</code>。</p>
           </div>
           <div class="branch-card bad">
-            <h4>ORDER_STATUS_ERROR / 其他失败</h4>
-            <p>不发送；尝试撤销 2018K 卡密，记 <code>confirm_failed</code>；删卡失败则把卡密 ID 写进详情。</p>
+            <h4>确认被明确拒绝（如 ORDER_STATUS_ERROR）</h4>
+            <p>不发送；尝试撤销已创建资源，记 <code>confirm_failed</code>；本地资源回滚失败则记 <code>resource_cleanup_failed</code>。</p>
           </div>
         </div>
         <ul style="margin-top:12px">
-          <li><code>mark_sending</code> 认领失败：说明已发出或另一条路径正在发，本次直接中止并回滚刚创建的资源。</li>
-          <li>发送失败：明确未写入时记 <code>send_failed</code> 并回滚；结果未知时记 <code>send_unknown</code>，保留资源并禁止重试。</li>
-          <li><code>确认发货已成功但消息明确未发送</code>：记 <code>confirmed_send_failed</code>，保留资源并禁止重试，需人工补发/核对。</li>
-          <li>本地卡密/账号链接回滚失败：记 <code>resource_cleanup_failed</code>，禁止重试并要求人工清理。</li>
-          <li>确认或发送过程取消/中断：记 <code>confirm_unknown</code>，保留资源，需人工核对。</li>
+          <li><code>mark_sending</code> 认领失败：说明已发出或另一条路径正在发，本次直接中止并回滚刚创建的资源；回滚失败记 <code>resource_cleanup_failed</code>。</li>
+          <li>确认发货被明确拒绝：不发送卡密，记 <code>confirm_failed</code>；尝试回滚已创建资源，回滚失败记 <code>resource_cleanup_failed</code>。</li>
+          <li>确认请求在成功前取消 / 中断或结果不明：记 <code>confirm_unknown</code>，保留资源并禁止重试。</li>
+          <li>确认成功后发送被取消或结果未知：记 <code>send_unknown</code>，保留资源并禁止重试；未启用确认时同样记此状态。</li>
+          <li>消息明确未发送：确认已成功时记 <code>confirmed_send_failed</code> 并保留资源；未启用确认时记 <code>send_failed</code> 并回滚，回滚失败记 <code>resource_cleanup_failed</code>。</li>
           <li>发送成功：<code>mark_delivered</code> + 写 outgoing 消息流水。</li>
         </ul>
       </section>
@@ -226,9 +226,9 @@
         <h2>记录 · 面板 · 可观测</h2>
         <p class="hint">所有结果都能在后台追溯</p>
         <ul>
-          <li>订单状态：<code>sending</code> / <code>delivered</code> / <code>confirm_failed</code> / <code>confirm_unknown</code> / <code>confirmed_send_failed</code> / <code>resource_cleanup_failed</code> / <code>send_failed</code> / <code>send_unknown</code> / <code>upstream_failed</code> / <code>invite_failed</code>。</li>
+          <li>订单状态：<code>sending</code> / <code>delivered</code> / <code>confirm_failed</code> / <code>confirm_unknown</code> / <code>confirmed_send_failed</code> / <code>resource_cleanup_failed</code> / <code>send_failed</code> / <code>send_unknown</code> / <code>upstream_unknown</code> / <code>upstream_failed</code> / <code>invite_failed</code> / <code>blocked</code>。</li>
           <li>消息流水、发货记录、账号连接状态、规则与卡密池都在面板查看；管理接口有 token / Host / CSRF / 限流保护。</li>
-          <li>2018K 健康检查只在启动、保存配置、手动点击时执行，不做定时轮询；建卡失败只记订单级原因。</li>
+          <li>2018K 健康检查只在启动、保存配置、手动点击时执行，不做定时轮询；明确建卡失败只记订单级原因，结果不明会禁止自动重试。</li>
           <li><code>ctl.py backup</code> 生成 SQLite 在线快照，<code>inspect-backup</code> 只读校验迁移包。</li>
         </ul>
       </section>
@@ -248,13 +248,16 @@
       <div class="side-card">
         <h3>订单状态</h3>
         <div class="legend">
-          <span class="pill amber">sending 发送中/结果未知</span>
+          <span class="pill amber">sending 已认领处理中</span>
           <span class="pill green">delivered 已发货</span>
-          <span class="pill red">confirm_failed 确认失败</span>
-          <span class="pill red">send_failed 发送失败</span>
-          <span class="pill red">confirmed_send_failed 确认成功但发送失败</span>
-          <span class="pill red">resource_cleanup_failed 资源回滚失败</span>
-          <span class="pill amber">upstream_failed 建卡失败</span>
+          <span class="pill red">confirm_failed 确认被明确拒绝</span>
+          <span class="pill amber">confirm_unknown 确认成功前结果不明</span>
+          <span class="pill red">send_failed 未确认时明确发送失败</span>
+          <span class="pill amber">send_unknown 确认成功后 / 未确认时发送取消或结果未知</span>
+          <span class="pill red">confirmed_send_failed 确认成功但发送明确失败</span>
+          <span class="pill red">resource_cleanup_failed 本地资源回滚失败</span>
+          <span class="pill amber">upstream_unknown 建卡结果不明，禁止自动重试</span>
+          <span class="pill amber">upstream_failed 明确建卡失败</span>
           <span class="pill amber">invite_failed 邀请失败</span>
           <span class="pill gray">blocked 鉴权拦截</span>
         </div>

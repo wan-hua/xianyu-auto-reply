@@ -11,9 +11,16 @@ from __future__ import annotations
 import asyncio
 import json
 
+import httpx
 import pytest
 
-from app.client import SendOutcomeUnknown, XianyuClient, XianyuError
+from app.client import (
+    ConfirmOutcomeUnknown,
+    OrderScanIncomplete,
+    SendOutcomeUnknown,
+    XianyuClient,
+    XianyuError,
+)
 
 
 class FakeWS:
@@ -129,6 +136,57 @@ async def test_send_text_safe_marks_transport_result_unknown():
         await client.send_text_safe("chat", "buyer", "hello")
 
 
+@pytest.mark.parametrize("failure", ["network", "non-json"])
+async def test_confirm_shipping_marks_ambiguous_response_unknown(failure):
+    def handler(request):
+        if failure == "network":
+            raise httpx.ReadTimeout("request timed out", request=request)
+        return httpx.Response(200, text="not json")
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = XianyuClient("unb=1; _m_h5_tk=tok_1", http_client=http_client)
+    try:
+        with pytest.raises(ConfirmOutcomeUnknown):
+            await client.confirm_shipping("order-1")
+    finally:
+        await client.close()
+
+
+async def test_confirm_shipping_keeps_business_rejection_definite(monkeypatch):
+    client = make_client()
+
+    async def fake_mtop(api, data):
+        return {"ret": ["FAIL::ORDER_STATUS_ERROR"]}
+
+    monkeypatch.setattr(client, "mtop", fake_mtop)
+
+    assert await client.confirm_shipping("order-1") == (False, "FAIL::ORDER_STATUS_ERROR")
+
+
+@pytest.mark.parametrize("ret", ["FAIL::NOT_SUCCESS", "SUCCESSFUL"])
+async def test_confirm_shipping_does_not_accept_success_substrings(monkeypatch, ret):
+    client = make_client()
+
+    async def fake_mtop(api, data):
+        return {"ret": [ret]}
+
+    monkeypatch.setattr(client, "mtop", fake_mtop)
+
+    assert await client.confirm_shipping("order-1") == (False, ret)
+
+
+async def test_confirm_shipping_missing_status_is_unknown(monkeypatch):
+    client = make_client()
+
+    async def fake_mtop(api, data):
+        return {"data": {}}
+
+    monkeypatch.setattr(client, "mtop", fake_mtop)
+
+    with pytest.raises(ConfirmOutcomeUnknown):
+        await client.confirm_shipping("order-1")
+
+
 async def test_list_pending_orders_fetches_pages_and_deduplicates(monkeypatch):
     client = make_client()
     first = {
@@ -199,9 +257,10 @@ async def test_list_pending_orders_preserves_orders_when_later_page_fails(monkey
 
     monkeypatch.setattr(client, "mtop", fake_mtop)
 
-    orders = await client.list_pending_orders()
+    with pytest.raises(OrderScanIncomplete) as exc:
+        await client.list_pending_orders()
 
-    assert [order["order_id"] for order in orders] == ["1"]
+    assert [order["order_id"] for order in exc.value.orders] == ["1"]
     assert calls == [1, 2]
 
 
@@ -273,6 +332,72 @@ async def test_list_pending_orders_continues_after_overlapping_page(monkeypatch)
     assert calls == [1, 2, 3, 4]
 
 
+async def test_list_pending_orders_continues_after_nonconsecutive_page_signature(monkeypatch):
+    client = make_client()
+    pending = {"commonData": {"orderId": "1", "orderStatus": "待发货"}}
+    other = {"commonData": {"orderId": "2", "orderStatus": "待发货"}}
+    shipped = {"commonData": {"orderId": "1", "orderStatus": "已发货"}}
+    third = {"commonData": {"orderId": "3", "orderStatus": "待发货"}}
+    pages = [[pending], [other], [shipped], [third], []]
+    calls = []
+
+    async def fake_mtop(api, data):
+        calls.append(data["pageNumber"])
+        return {"ret": ["SUCCESS"], "data": {"module": {"items": pages[data["pageNumber"] - 1]}}}
+
+    monkeypatch.setattr(client, "mtop", fake_mtop)
+
+    orders = await client.list_pending_orders()
+
+    assert [order["order_id"] for order in orders] == ["2", "3"]
+    assert calls == [1, 2, 3, 4, 5]
+
+
+async def test_list_pending_orders_caps_record_count_and_page_size(monkeypatch):
+    monkeypatch.setattr("app.client._MAX_PENDING_ORDER_RECORDS", 3)
+    client = make_client()
+    calls = []
+
+    async def fake_mtop(api, data):
+        calls.append(data)
+        return {"ret": ["SUCCESS"], "data": {"module": {"items": [{
+            "commonData": {"orderId": str(data["pageNumber"]), "orderStatus": "待发货"},
+        }]}}}
+
+    monkeypatch.setattr(client, "mtop", fake_mtop)
+
+    with pytest.raises(OrderScanIncomplete) as exc:
+        await client.list_pending_orders(page_size=10_000)
+
+    assert [order["order_id"] for order in exc.value.orders] == ["1", "2", "3"]
+    assert [request["pageNumber"] for request in calls] == [1, 2, 3, 4]
+    assert all(request["rowsPerPage"] == 100 for request in calls)
+
+
+async def test_list_pending_orders_requests_final_empty_page_after_record_cap(monkeypatch):
+    monkeypatch.setattr("app.client._MAX_PENDING_ORDER_RECORDS", 3)
+    client = make_client()
+    calls = []
+
+    async def fake_mtop(api, data):
+        calls.append(data["pageNumber"])
+        page_items = {
+            1: [
+                {"commonData": {"orderId": "1", "orderStatus": "待发货"}},
+                {"commonData": {"orderId": "2", "orderStatus": "待发货"}},
+            ],
+            2: [{"commonData": {"orderId": "3", "orderStatus": "待发货"}}],
+        }
+        return {"ret": ["SUCCESS"], "data": {"module": {"items": page_items.get(data["pageNumber"], [])}}}
+
+    monkeypatch.setattr(client, "mtop", fake_mtop)
+
+    orders = await client.list_pending_orders(page_size=2)
+
+    assert [order["order_id"] for order in orders] == ["1", "2", "3"]
+    assert calls == [1, 2, 3]
+
+
 async def test_list_pending_orders_stops_when_page_repeats(monkeypatch):
     client = make_client()
     item = {"commonData": {"orderStatus": "已发货"}}
@@ -284,7 +409,9 @@ async def test_list_pending_orders_stops_when_page_repeats(monkeypatch):
 
     monkeypatch.setattr(client, "mtop", fake_mtop)
 
-    assert await client.list_pending_orders() == []
+    with pytest.raises(OrderScanIncomplete) as exc:
+        await client.list_pending_orders()
+    assert exc.value.orders == []
     assert calls == [1, 2, 3]
 
 
@@ -360,6 +487,26 @@ async def test_list_pending_orders_continues_after_idless_page(monkeypatch):
     assert calls == [1, 2, 3]
 
 
+async def test_list_pending_orders_continues_after_nonconsecutive_idless_page(monkeypatch):
+    client = make_client()
+    idless = {"commonData": {"orderStatus": "已发货"}}
+    valid = {"commonData": {"orderId": "valid", "orderStatus": "待发货"}}
+    ignored = {"commonData": {"orderId": "ignored", "orderStatus": "待发货"}}
+    pages = [[idless], [valid], [idless], [ignored], []]
+    calls = []
+
+    async def fake_mtop(api, data):
+        calls.append(data["pageNumber"])
+        return {"ret": ["SUCCESS"], "data": {"module": {"items": pages[data["pageNumber"] - 1]}}}
+
+    monkeypatch.setattr(client, "mtop", fake_mtop)
+
+    orders = await client.list_pending_orders()
+
+    assert [order["order_id"] for order in orders] == ["valid", "ignored"]
+    assert calls == [1, 2, 3, 4, 5]
+
+
 @pytest.mark.parametrize("response", [
     {"ret": None, "data": {"module": {"items": []}}},
     {"ret": ["SUCCESS"], "data": []},
@@ -383,7 +530,10 @@ async def test_list_pending_orders_rejects_malformed_response(monkeypatch, respo
 
     monkeypatch.setattr(client, "mtop", fake_mtop)
 
-    assert [order["order_id"] for order in await client.list_pending_orders()] == ["1"]
+    with pytest.raises(OrderScanIncomplete) as exc:
+        await client.list_pending_orders()
+
+    assert [order["order_id"] for order in exc.value.orders] == ["1"]
     assert calls == [1, 2]
 
 
@@ -396,4 +546,6 @@ async def test_list_pending_orders_rejects_non_list_items(monkeypatch, items):
 
     monkeypatch.setattr(client, "mtop", fake_mtop)
 
-    assert await client.list_pending_orders() == []
+    with pytest.raises(OrderScanIncomplete) as exc:
+        await client.list_pending_orders()
+    assert exc.value.orders == []

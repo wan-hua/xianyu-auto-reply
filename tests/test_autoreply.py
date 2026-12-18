@@ -326,6 +326,21 @@ async def test_worker_records_hit_when_send_outcome_is_unknown(db, fast_reply):
     assert await db.fetch_one("SELECT id FROM reply_hits") is not None
 
 
+async def test_worker_holds_auto_reply_if_hit_persistence_fails(db, fast_reply, monkeypatch):
+    worker = await build_worker(db)
+    await save_reply_rule(db, kind="item", once_per_chat=True)
+    msg = make_message()
+
+    async def fail_record_reply_hit(*args, **kwargs):
+        raise OSError("database unavailable")
+
+    monkeypatch.setattr(db, "record_reply_hit", fail_record_reply_hit)
+    await await_reply(worker, msg)
+    assert len(worker.client.sent) == 1
+    assert await worker._maybe_auto_reply(msg) is None
+    assert len(worker.client.sent) == 1
+
+
 def frame_with(payload) -> str:
     import base64
     import json

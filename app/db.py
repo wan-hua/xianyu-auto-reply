@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import secrets
@@ -596,34 +597,55 @@ class Database:
         先匹配该商品专属的卡密，再退化到通配池；取出时立刻标记 sold，
         依靠 UPDATE ... WHERE status = 'available' 保证不会重复发同一张。
         """
+        card_id: int | None = None
+        sold_at: str | None = None
+        commit_started = False
         conn = await self.connect()
         try:
-            await conn.execute("BEGIN IMMEDIATE")
-            cur = await conn.execute(
-                "SELECT id, content FROM cards WHERE status = 'available'"
-                " AND (item_id = ? OR item_id = '*')"
-                " ORDER BY CASE WHEN item_id = ? THEN 0 ELSE 1 END, id LIMIT 1",
-                (item_id, item_id),
-            )
-            row = await cur.fetchone()
-            if row is None:
+            try:
+                await conn.execute("BEGIN IMMEDIATE")
+                cur = await conn.execute(
+                    "SELECT id, content FROM cards WHERE status = 'available'"
+                    " AND (item_id = ? OR item_id = '*')"
+                    " ORDER BY CASE WHEN item_id = ? THEN 0 ELSE 1 END, id LIMIT 1",
+                    (item_id, item_id),
+                )
+                row = await cur.fetchone()
+                if row is None:
+                    await conn.rollback()
+                    return CardAllocation(card_id=None, content=None)
+                card_id = int(row["id"])
+                # Match this lease exactly so delayed cleanup cannot release a later one.
+                sold_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
+                cur = await conn.execute(
+                    "UPDATE cards SET status = 'sold', order_id = ?, buyer_id = ?, sold_at = ?"
+                    " WHERE id = ? AND status = 'available'",
+                    (order_id, buyer_id, sold_at, card_id),
+                )
+                if cur.rowcount == 0:
+                    await conn.rollback()
+                    return CardAllocation(card_id=None, content=None)
+                commit_started = True
+                await conn.commit()
+                return CardAllocation(card_id=card_id, content=str(row["content"]))
+            except Exception:
                 await conn.rollback()
-                return CardAllocation(card_id=None, content=None)
-            cur = await conn.execute(
-                "UPDATE cards SET status = 'sold', order_id = ?, buyer_id = ?, sold_at = ?"
-                " WHERE id = ? AND status = 'available'",
-                (order_id, buyer_id, now_iso(), row["id"]),
-            )
-            if cur.rowcount == 0:
-                await conn.rollback()
-                return CardAllocation(card_id=None, content=None)
-            await conn.commit()
-            return CardAllocation(card_id=int(row["id"]), content=str(row["content"]))
-        except Exception:
-            await conn.rollback()
+                raise
+            finally:
+                await conn.close()
+        except asyncio.CancelledError:
+            if commit_started and card_id is not None and sold_at is not None:
+                try:
+                    await self.execute(
+                        "UPDATE cards SET status = 'available', order_id = NULL,"
+                        " buyer_id = NULL, sold_at = NULL"
+                        " WHERE id = ? AND status = 'sold' AND order_id IS ?"
+                        " AND buyer_id IS ? AND sold_at = ?",
+                        (card_id, order_id, buyer_id, sold_at),
+                    )
+                except Exception:
+                    logger.exception("卡密分配取消后释放卡密 %s 失败", card_id)
             raise
-        finally:
-            await conn.close()
 
     async def release_card(self, card_id: int) -> None:
         await self.execute(
@@ -726,56 +748,68 @@ class Database:
         buyer_id: str | None,
         count: int,
         ttl_days: int,
+        *,
+        token: str | None = None,
     ) -> AccountAllocation | None:
-        """原子地锁定 N 个账号并生成一个专属链接；库存不足返回 None。"""
+        """原子锁定 N 个账号；库存不足返回 None。可预提供不可猜的链接 token。"""
         want = max(1, int(count))
+        commit_started = False
         conn = await self.connect()
         try:
-            await conn.execute("BEGIN IMMEDIATE")
-            cur = await conn.execute(
-                "SELECT id, item_id, payload FROM account_pool"
-                " WHERE status = 'available' AND (item_id = ? OR item_id = '*')"
-                " ORDER BY CASE WHEN item_id = ? THEN 0 ELSE 1 END, id LIMIT ?",
-                (item_id, item_id, want),
-            )
-            rows = await cur.fetchall()
-            if len(rows) < want:
-                await conn.rollback()
-                return None
-
-            token = secrets.token_urlsafe(32)
-            ts = now_iso()
-            expires_at = (datetime.now() + timedelta(days=max(1, int(ttl_days)))).strftime(
-                "%Y-%m-%d %H:%M:%S"
-            )
-            accounts: list[dict[str, Any]] = []
-            for row in rows:
-                accounts.append(self._decrypt_pool_payload(str(row["payload"])))
-            for row in rows:
-                await conn.execute(
-                    "UPDATE account_pool SET status = 'assigned', link_token = ?,"
-                    " order_id = ?, buyer_id = ?, assigned_at = ? WHERE id = ?",
-                    (token, order_id, buyer_id, ts, row["id"]),
+            try:
+                await conn.execute("BEGIN IMMEDIATE")
+                cur = await conn.execute(
+                    "SELECT id, item_id, payload FROM account_pool"
+                    " WHERE status = 'available' AND (item_id = ? OR item_id = '*')"
+                    " ORDER BY CASE WHEN item_id = ? THEN 0 ELSE 1 END, id LIMIT ?",
+                    (item_id, item_id, want),
                 )
-            await conn.execute(
-                "INSERT INTO account_links"
-                " (token, order_id, item_id, account_count, expires_at, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (token, order_id, item_id, len(rows), expires_at, ts),
-            )
-            await conn.commit()
-            return AccountAllocation(
-                token=token,
-                item_id=item_id,
-                order_id=order_id,
-                accounts=accounts,
-                expires_at=expires_at,
-            )
-        except Exception:
-            await conn.rollback()
+                rows = await cur.fetchall()
+                if len(rows) < want:
+                    await conn.rollback()
+                    return None
+
+                token = token or secrets.token_urlsafe(32)
+                ts = now_iso()
+                expires_at = (datetime.now() + timedelta(days=max(1, int(ttl_days)))).strftime(
+                    "%Y-%m-%d %H:%M:%S"
+                )
+                accounts: list[dict[str, Any]] = []
+                for row in rows:
+                    accounts.append(self._decrypt_pool_payload(str(row["payload"])))
+                for row in rows:
+                    await conn.execute(
+                        "UPDATE account_pool SET status = 'assigned', link_token = ?,"
+                        " order_id = ?, buyer_id = ?, assigned_at = ? WHERE id = ?",
+                        (token, order_id, buyer_id, ts, row["id"]),
+                    )
+                await conn.execute(
+                    "INSERT INTO account_links"
+                    " (token, order_id, item_id, account_count, expires_at, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?)",
+                    (token, order_id, item_id, len(rows), expires_at, ts),
+                )
+                commit_started = True
+                await conn.commit()
+                return AccountAllocation(
+                    token=token,
+                    item_id=item_id,
+                    order_id=order_id,
+                    accounts=accounts,
+                    expires_at=expires_at,
+                )
+            except Exception:
+                await conn.rollback()
+                raise
+            finally:
+                await conn.close()
+        except asyncio.CancelledError:
+            if commit_started and token is not None:
+                try:
+                    await self.release_account_link(token)
+                except Exception:
+                    logger.exception("账号分配取消后释放链接 %s 失败", token)
             raise
-        finally:
-            await conn.close()
 
     async def release_account_link(self, token: str) -> int:
         """发货失败时把账号放回池子并删掉链接；返回恢复的账号数。"""
@@ -871,17 +905,16 @@ class Database:
     # ---------------------------------------------------------------- 订单
 
     async def delivered_order_exists(self, account_id: int, order_id: str | None) -> bool:
-        """已发货、发送中/结果未知、待人工处理或小小怪已耐久预占的订单，不允许自动重放。
+        """已发货、发送中/结果未知、待人工处理或已耐久预占的订单，不允许自动重放。
 
-        2018K 失败记录仍允许重试；小小怪没有幂等/查询建卡结果协议，
-        处理中、未知、待人工处理状态必须先核对，不能再次建卡。
+        2018K 明确失败可重试；建卡超时或小小怪建卡结果未知时必须先人工核对。
         """
         if not order_id:
             return False
         row = await self.fetch_one(
             "SELECT id FROM orders WHERE account_id = ? AND order_id = ? "
             "AND status IN ('delivered', 'sending', 'send_unknown', 'confirm_unknown', "
-            "'confirmed_send_failed', 'resource_cleanup_failed', "
+            "'upstream_unknown', 'confirmed_send_failed', 'resource_cleanup_failed', "
             "'xxgkami_provisioning', 'xxgkami_unknown', 'xxgkami_manual')",
             (account_id, order_id),
         )
@@ -914,7 +947,7 @@ class Database:
 
     #: mark_sending 不允许覆盖的状态：已发出、结果需人工处理，或正由另一条路径发送。
     _SENDING_CLAIM_BLOCKED = frozenset({
-        "delivered", "sending", "send_unknown", "confirm_unknown", "topup_unknown",
+        "delivered", "sending", "send_unknown", "confirm_unknown", "upstream_unknown", "topup_unknown",
         "confirmed_send_failed", "resource_cleanup_failed",
     }) | _XXGKAMI_BLOCKED
 
@@ -926,7 +959,7 @@ class Database:
         两条触发路径（IM 推送 + 订单轮询）各自决策、各自锁卡后，都调
         record_order 写 sending 时谁也拦不住谁，最后同一单会发两张卡。
         这里用 BEGIN IMMEDIATE + 状态条件更新做认领：
-        delivered / sending / send_unknown 一律拒绝，失败状态允许重试。
+        delivered / sending / send_unknown / upstream_unknown 一律拒绝，明确失败状态允许重试。
         返回 True 表示本次抢到了发送权。
         """
         if claim_status not in ("sending", "xxgkami_provisioning"):
@@ -992,7 +1025,7 @@ class Database:
         finally:
             await conn.close()
 
-    async def record_order(self, **fields: Any) -> int:
+    async def record_order(self, *, claim_token: str | None = None, **fields: Any) -> int:
         """记录一次发货。
 
         同一 (账号, 订单号) 只保留一行；「查 + 写」放在同一个 BEGIN IMMEDIATE
@@ -1031,10 +1064,21 @@ class Database:
                     return int(existing["id"])
                 if (
                     previous_status == "sending"
+                    and update_fields.get("status") == "resource_cleanup_failed"
+                    and (
+                        not claim_token
+                        or "delivery_claim:" + claim_token not in str(existing["detail"] or "")
+                    )
+                ):
+                    # Only the owner of a durable claim may replace it with cleanup failure.
+                    await conn.rollback()
+                    return int(existing["id"])
+                if (
+                    previous_status == "sending"
                     and update_fields.get("status", previous_status)
                     not in {
                         "sending", "send_failed", "confirm_failed", "send_unknown",
-                        "confirm_unknown", "confirmed_send_failed",
+                        "confirm_unknown", "upstream_unknown", "confirmed_send_failed",
                         "resource_cleanup_failed", "delivered",
                     }
                 ):
@@ -1047,6 +1091,14 @@ class Database:
                     not in {"send_unknown", "confirm_unknown", "delivered"}
                 ):
                     # 发送/确认结果未知时不能被低可信审计降级并自动重试。
+                    await conn.rollback()
+                    return int(existing["id"])
+                if (
+                    previous_status == "upstream_unknown"
+                    and update_fields.get("status", previous_status)
+                    not in {"upstream_unknown", "delivered"}
+                ):
+                    # 2018K 超时后可能已建卡，迟到失败记录不能重新开放订单重试。
                     await conn.rollback()
                     return int(existing["id"])
                 if (

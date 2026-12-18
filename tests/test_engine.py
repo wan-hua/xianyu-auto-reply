@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+
+import pytest
+
 from app.codec import IncomingMessage
 from app.engine import DeliveryEngine, pick_rule, render
 
@@ -101,6 +105,37 @@ async def test_decide_takes_multiple_cards_for_quantity(db):
     assert cards["CARD-C"]["status"] == "available"
 
 
+async def test_cancel_during_partial_card_release_finishes_all_releases(db, monkeypatch):
+    await db.save_rule({
+        "name": "月卡", "item_id": "*", "enabled": True, "mode": "card",
+        "content": "卡密：{card}", "auto_confirm": False, "priority": 0, "remark": "",
+    })
+    await db.add_cards(["CARD-A", "CARD-B"], "*")
+    engine = DeliveryEngine(db)
+    release_card = db.release_card
+    release_started = asyncio.Event()
+    allow_release = asyncio.Event()
+    released: list[int] = []
+
+    async def slow_release(card_id: int) -> None:
+        release_started.set()
+        await allow_release.wait()
+        released.append(card_id)
+        await release_card(card_id)
+
+    monkeypatch.setattr(db, "release_card", slow_release)
+    task = asyncio.create_task(engine.decide(1, make_message(quantity=3)))
+    await asyncio.wait_for(release_started.wait(), timeout=3)
+    task.cancel()
+    allow_release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert len(released) == 2
+    assert all(card["status"] == "available" for card in await db.list_cards())
+
+
 async def test_decide_skips_when_card_stock_empty(db):
     await db.save_rule({
         "name": "月卡", "item_id": "*", "enabled": True, "mode": "card",
@@ -110,6 +145,26 @@ async def test_decide_skips_when_card_stock_empty(db):
     decision = await engine.decide(1, make_message())
     assert not decision.should_deliver
     assert "库存" in decision.reason
+
+
+async def test_partial_card_release_failure_blocks_order_replay(db, monkeypatch):
+    await db.save_rule({
+        "name": "月卡", "item_id": "*", "enabled": True, "mode": "card",
+        "content": "卡密：{card}", "auto_confirm": False, "priority": 0, "remark": "",
+    })
+    await db.add_cards(["CARD-A"], "*")
+
+    async def fail_release(card_id: int) -> None:
+        raise OSError("release failed")
+
+    monkeypatch.setattr(db, "release_card", fail_release)
+    engine = DeliveryEngine(db)
+
+    decision = await engine.decide(1, make_message(quantity=2))
+
+    assert not decision.should_deliver
+    assert (await db.list_orders())[0]["status"] == "resource_cleanup_failed"
+    assert await db.delivered_order_exists(1, "2503688126356636370")
 
 
 async def test_decide_deduplicates_by_order(db):

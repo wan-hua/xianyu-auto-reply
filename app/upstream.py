@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .config import find_k2018_instance, k2018_admin_ready, settings
-from .k2018 import K2018AdminClient, K2018Client, K2018Error
+from .k2018 import K2018AdminClient, K2018Client, K2018Error, K2018OutcomeUnknown
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +28,10 @@ CARD_LABEL_MAX_CHARS = 100
 
 class UpstreamError(RuntimeError):
     """上游建卡失败。"""
+
+
+class UpstreamOutcomeUnknown(UpstreamError):
+    """上游创建请求可能成功，必须核对后才能重试。"""
 
 
 @dataclass(slots=True)
@@ -191,6 +195,9 @@ class Provisioner:
                 days=int(days),
                 remark=remark,
             )
+        except K2018OutcomeUnknown as exc:
+            logger.warning("2018K 创建卡密结果未知，禁止自动重试：%s", exc)
+            raise UpstreamOutcomeUnknown(str(exc)) from exc
         except K2018Error as exc:
             # 建卡失败是「这一单」的业务结果，不等于实例连接异常。
             # 例如 2018K 返回「请求数据已经过期」时，obtainSoftware 自检

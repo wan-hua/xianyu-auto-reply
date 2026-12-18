@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import pytest
 
+from app.client import OrderScanIncomplete
 from app.engine import DeliveryEngine
 from app.runner import AccountWorker
 
@@ -137,6 +138,21 @@ async def test_polling_delivers_paid_order_without_any_push(db):
     orders = await db.list_orders()
     assert orders[0]["status"] == "delivered"
     assert orders[0]["order_id"] == ORDER_ID
+
+
+async def test_poll_processes_known_orders_from_incomplete_scan(db):
+    class IncompleteClient(FakeClient):
+        async def list_pending_orders(self):
+            orders = await super().list_pending_orders()
+            raise OrderScanIncomplete("later page malformed", orders)
+
+    await db.save_rule(dict(UPSTREAM_RULE))
+    worker, provisioner = await build(db, [real_order()])
+    worker.client = IncompleteClient([real_order()])
+
+    assert await worker._poll_pending_orders() == 1
+    assert len(provisioner.calls) == 1
+    assert len(worker.client.sent) == 1
 
 
 async def test_polling_skips_unpaid_and_closed(db):

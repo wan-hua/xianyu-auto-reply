@@ -42,6 +42,10 @@ class K2018Error(RuntimeError):
     """2018K 接口调用或加解密失败。"""
 
 
+class K2018OutcomeUnknown(K2018Error):
+    """创建卡密请求可能成功，但没有收到可用的卡密 ID。"""
+
+
 @dataclass(slots=True)
 class K2018Card:
     """一张刚创建出来的 2018K 卡密。"""
@@ -160,14 +164,27 @@ class K2018Client:
 
     async def _get(self, path: str, params: dict[str, Any], what: str) -> dict[str, Any]:
         client = await self._client()
+        creates_card = path == "/createNetworkAuthentication"
         try:
             resp = await client.get(self.base_url + path, params=params)
         except httpx.HTTPError as exc:
-            raise K2018Error(what + "网络请求失败：" + str(exc)) from exc
-        data = _json_of(resp, what)
+            error = K2018OutcomeUnknown if creates_card else K2018Error
+            raise error(what + "网络请求失败：" + str(exc)) from exc
+        try:
+            data = _json_of(resp, what)
+        except K2018Error as exc:
+            if creates_card:
+                raise K2018OutcomeUnknown(str(exc)) from exc
+            raise
+        if resp.status_code >= 500 and creates_card:
+            raise K2018OutcomeUnknown(
+                what + "返回 HTTP " + str(resp.status_code) + "，创建结果未知"
+            )
         if resp.status_code >= 400:
             raise K2018Error(what + "HTTP " + str(resp.status_code) + "：" + _message_of(data, ""))
         if not data.get("success"):
+            if creates_card and data.get("success") is not False:
+                raise K2018OutcomeUnknown(what + "未明确返回创建结果")
             raise K2018Error(what + "失败：" + _message_of(data, "code=" + str(data.get("code"))))
         return data
 
@@ -241,7 +258,10 @@ class K2018Client:
                     auth_id = str(value).strip()
                     break
         if not auth_id:
-            raise K2018Error("2018K 创建卡密成功但没返回卡密 ID：" + json.dumps(raw, ensure_ascii=False)[:200])
+            raise K2018OutcomeUnknown(
+                "2018K 创建卡密成功但没返回卡密 ID："
+                + json.dumps(raw, ensure_ascii=False)[:200]
+            )
         logger.info(
             "2018K 已创建卡密 %s（实例 %s，%s，备注 %s）",
             _mask(auth_id), software_id[-8:], "永久" if days == 0 else f"{days} 天",

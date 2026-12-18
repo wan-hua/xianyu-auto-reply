@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import re
@@ -58,6 +59,11 @@ TOKEN_API = "mtop.taobao.idlemessage.pc.login.token"
 #: 不能作为失效判据。
 LOGIN_STATE_API = "mtop.idle.web.user.page.nav"
 REFRESH_MH5TK_API = "mtop.gaia.nodejs.gaia.idle.data.gw.v2.index.get"
+
+# shortcut: cap requests at 100 and scans at 10,000 records + one final page.
+# Raise after verifying live seller-history limits.
+_MAX_ORDER_PAGE_SIZE = 100
+_MAX_PENDING_ORDER_RECORDS = 10_000
 
 #: accessToken 进程内缓存：unb -> (token, _m_h5_tk, expire_at)。
 #: 重连时不必每次都打 token 接口，既快也少一次触发风控的机会。
@@ -136,11 +142,31 @@ def _find_order_id(text: str) -> str:
     return ""
 
 
-def _ret_text(payload: dict[str, Any]) -> str:
+def _ret_values(payload: Any) -> tuple[str, ...]:
+    if not isinstance(payload, dict):
+        return ()
     ret = payload.get("ret")
-    if isinstance(ret, list):
-        return " ".join(str(item) for item in ret)
+    if isinstance(ret, str):
+        return (ret,)
+    if isinstance(ret, (list, tuple)) and all(isinstance(item, str) for item in ret):
+        return tuple(ret)
+    return ()
+
+
+def _ret_text(payload: Any) -> str:
+    values = _ret_values(payload)
+    if values:
+        return " ".join(values)
+    ret = payload.get("ret") if isinstance(payload, dict) else None
     return str(ret or "")
+
+
+def _is_success_ret(payload: Any) -> bool:
+    return any(
+        value.strip().upper() == "SUCCESS"
+        or value.strip().upper().startswith("SUCCESS::")
+        for value in _ret_values(payload)
+    )
 
 
 def _is_token_expired(ret: str) -> bool:
@@ -237,8 +263,24 @@ class XianyuError(RuntimeError):
     """闲鱼接口调用失败。"""
 
 
+class OrderScanIncomplete(XianyuError):
+    """分页扫描中断；orders 中是已收集到的部分结果。"""
+
+    def __init__(self, message: str, orders: list[dict[str, Any]]) -> None:
+        super().__init__(message)
+        self.orders = orders
+
+
 class SendOutcomeUnknown(XianyuError):
     """消息写入可能已被平台接受，不能安全重试或撤销货物。"""
+
+
+class ConfirmOutcomeUnknown(XianyuError):
+    """确认发货请求可能已被平台接受，调用方应先核对订单再处理。"""
+
+
+class _MtopNonJsonResponse(XianyuError):
+    """An mtop response could not be parsed as JSON."""
 
 
 class CookieExpired(XianyuError):
@@ -449,8 +491,8 @@ class XianyuClient:
             )
             try:
                 payload = resp.json()
-            except ValueError as exc:  # pragma: no cover - 网络异常分支
-                raise XianyuError(f"{api} 返回非 JSON: {resp.status_code}") from exc
+            except ValueError as exc:
+                raise _MtopNonJsonResponse(f"{api} 返回非 JSON: {resp.status_code}") from exc
 
             ret = _ret_text(payload)
             last_ret = ret
@@ -545,7 +587,7 @@ class XianyuClient:
         """用业务接口确认登录态还有效；失效由 mtop() 抛 CookieExpired。"""
         payload = await self.mtop(LOGIN_STATE_API, {})
         ret = " ".join(str(x) for x in (payload.get("ret") or []))
-        if "SUCCESS" in ret.upper():
+        if _is_success_ret(payload):
             return True
         raise XianyuError(f"登录态自检未通过：{ret or payload}")
 
@@ -612,12 +654,25 @@ class XianyuClient:
         data = {"orderId": str(order_id), "tradeText": "", "picList": [], "newUnconsign": True}
         try:
             payload = await self.mtop("mtop.taobao.idle.logistic.consign.dummy", data)
+        except (httpx.HTTPError, TimeoutError, _MtopNonJsonResponse) as exc:
+            raise ConfirmOutcomeUnknown("确认发货结果未知: " + str(exc)) from exc
         except XianyuError as exc:
             return False, str(exc)
-        ret = " ".join(payload.get("ret", []))
-        if "SUCCESS" in ret.upper():
+        if not isinstance(payload, dict):
+            raise ConfirmOutcomeUnknown("确认发货响应结构异常")
+        raw_ret = payload.get("ret")
+        if isinstance(raw_ret, str):
+            ret_values = (raw_ret,)
+        elif isinstance(raw_ret, list) and all(isinstance(value, str) for value in raw_ret):
+            ret_values = raw_ret
+        else:
+            raise ConfirmOutcomeUnknown("确认发货响应缺少有效 ret 状态")
+        ret = " ".join(ret_values).strip()
+        if not ret:
+            raise ConfirmOutcomeUnknown("确认发货响应状态为空")
+        if _is_success_ret(payload):
             return True, ret
-        return False, ret or "未知返回"
+        return False, ret
 
     async def list_sold_orders(self, page_size: int = 100) -> list[dict[str, Any]]:
         """拉卖家订单列表，保留状态、买家、评价状态和右侧按钮动作。
@@ -638,7 +693,7 @@ class XianyuClient:
             logger.warning("拉订单列表失败：%s", exc)
             return []
         ret = " ".join(resp.get("ret", []))
-        if "SUCCESS" not in ret.upper():
+        if not _is_success_ret(resp):
             logger.warning("订单列表返回异常：%s", ret)
             return []
         module = _as_dict_local((resp.get("data") or {}).get("module"))
@@ -688,7 +743,7 @@ class XianyuClient:
         except XianyuError as exc:
             return False, str(exc)
         ret = " ".join(payload.get("ret", []))
-        if "SUCCESS" in ret.upper():
+        if _is_success_ret(payload):
             return True, ret
         return False, ret or "未知返回"
 
@@ -701,7 +756,7 @@ class XianyuClient:
         except XianyuError as exc:
             return False, str(exc)
         ret = " ".join(payload.get("ret", []))
-        if "SUCCESS" in ret.upper():
+        if _is_success_ret(payload):
             return True, ret
         return False, ret or "未知返回"
 
@@ -730,7 +785,7 @@ class XianyuClient:
         data = payload.get("data") or {}
         module = data.get("module") or {}
         issued = bool(module.get("issued"))
-        if "SUCCESS" in ret.upper() and issued:
+        if _is_success_ret(payload) and issued:
             return True, ret
         return False, ret or "未返回领取结果"
 
@@ -750,7 +805,7 @@ class XianyuClient:
         except XianyuError as exc:
             return False, str(exc)
         ret = " ".join(payload.get("ret", []))
-        if "SUCCESS" in ret.upper():
+        if _is_success_ret(payload):
             return True, ret
         return False, ret or "未知返回"
 
@@ -807,7 +862,7 @@ class XianyuClient:
             return []
 
         ret = " ".join(resp.get("ret", []))
-        if "SUCCESS" not in ret.upper():
+        if not _is_success_ret(resp):
             logger.warning("拉商品列表返回异常：%s", ret)
             return []
 
@@ -844,7 +899,7 @@ class XianyuClient:
             raise XianyuError("item_id 不能为空")
         resp = await self.mtop("mtop.taobao.idle.pc.detail", {"itemId": item_id})
         ret = _ret_text(resp)
-        if "SUCCESS" not in ret.upper():
+        if not _is_success_ret(resp):
             raise XianyuError("商品详情返回异常：" + (ret or "未知错误"))
         item = ((resp.get("data") or {}).get("itemDO")) if isinstance(resp.get("data"), dict) else {}
         if not isinstance(item, dict) or not item:
@@ -1145,14 +1200,25 @@ class XianyuClient:
         """拉「待发货」订单。
 
         这是 IM 推送之外的兜底：订单推送丢了（断开、风控、版本变更），
-        只要这里还能查到，就还能发货。
+        只要这里还能查到，就还能发货。分页中断或触及安全上限时抛出
+        OrderScanIncomplete，并附带已读取的订单，避免把部分扫描误当成完整结果。
         """
+        page_size = max(1, min(int(page_size), _MAX_ORDER_PAGE_SIZE))
         pending: list[dict[str, Any]] = []
         pending_by_id: dict[str, dict[str, Any] | None] = {}
-        # The API can repeat a non-empty page instead of terminating.
-        last_page_signature: tuple[str, ...] | None = None
+        previous_page_signature: bytes | None = None
         repeated_page_count = 0
+        records_seen = 0
         page_number = 1
+
+        def incomplete(message: str) -> None:
+            logger.warning("%s", message)
+            raise OrderScanIncomplete(
+                message,
+                [candidate for candidate in pending
+                 if pending_by_id.get(candidate["order_id"]) is candidate],
+            )
+
         while True:
             payload = {
                 "pageNumber": page_number,
@@ -1164,12 +1230,10 @@ class XianyuClient:
             try:
                 resp = await self.mtop("mtop.taobao.idle.trade.merchant.sold.get", payload)
             except Exception as exc:
-                logger.warning("拉订单列表失败：%s", exc)
-                return pending
+                incomplete("拉订单列表失败：" + str(exc))
 
             if not isinstance(resp, dict):
-                logger.warning("订单列表第 %s 页响应格式异常", page_number)
-                return pending
+                incomplete(f"订单列表第 {page_number} 页响应格式异常")
             raw_ret = resp.get("ret", [])
             if isinstance(raw_ret, str):
                 ret_values = (raw_ret,)
@@ -1178,42 +1242,37 @@ class XianyuClient:
             ):
                 ret_values = raw_ret
             else:
-                logger.warning("订单列表第 %s 页 ret 格式异常", page_number)
-                return pending
+                incomplete(f"订单列表第 {page_number} 页 ret 格式异常")
             ret = " ".join(ret_values)
-            if not any(
-                value.strip().upper() == "SUCCESS"
-                or value.strip().upper().startswith("SUCCESS::")
-                for value in ret_values
-            ):
-                logger.warning("订单列表返回异常：%s", ret)
-                return pending
+            if not _is_success_ret(resp):
+                incomplete("订单列表返回异常：" + ret)
 
             if "data" not in resp or not isinstance(resp["data"], dict):
-                logger.warning("订单列表第 %s 页 data 格式异常", page_number)
-                return pending
+                incomplete(f"订单列表第 {page_number} 页 data 格式异常")
             raw_data = resp["data"]
             if "module" not in raw_data or not isinstance(raw_data["module"], dict):
-                logger.warning("订单列表第 %s 页 module 格式异常", page_number)
-                return pending
+                incomplete(f"订单列表第 {page_number} 页 module 格式异常")
             module = _as_dict_local(raw_data["module"])
             if "items" not in module:
-                logger.warning("订单列表第 %s 页 items 字段缺失", page_number)
-                return pending
+                incomplete(f"订单列表第 {page_number} 页 items 字段缺失")
             items = module["items"]
             if not isinstance(items, list):
-                logger.warning("订单列表第 %s 页数据格式异常", page_number)
-                return pending
+                incomplete(f"订单列表第 {page_number} 页数据格式异常")
             if not items:
                 break
-            page_order_ids: list[str] = []
+            if records_seen >= _MAX_PENDING_ORDER_RECORDS:
+                incomplete(
+                    f"订单列表达到 {_MAX_PENDING_ORDER_RECORDS} 条记录，且仍有后续订单，结果不完整"
+                )
+            remaining = _MAX_PENDING_ORDER_RECORDS - records_seen
+            truncated = len(items) > remaining
+            items = items[:remaining]
+            records_seen += len(items)
             for item in items:
                 if not isinstance(item, dict):
                     continue
                 common = _as_dict_local(item.get("commonData"))
                 order_id = str(common.get("orderId") or "").strip()
-                if order_id:
-                    page_order_ids.append(order_id)
                 if str(common.get("orderStatus") or "").strip() not in {
                     "待发货", "等待卖家发货",
                 }:
@@ -1246,15 +1305,22 @@ class XianyuClient:
                 if existing["quantity"] == 1 and candidate["quantity"] != 1:
                     existing["quantity"] = candidate["quantity"]
                 existing["raw"] = _merge_order_payload(existing["raw"], candidate["raw"])
-            page_signature = tuple(page_order_ids)
-            if page_signature == last_page_signature:
+            page_signature = hashlib.sha256(
+                json.dumps(
+                    items, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+                ).encode("utf-8")
+            ).digest()
+            if page_signature == previous_page_signature:
                 repeated_page_count += 1
             else:
                 repeated_page_count = 0
+            previous_page_signature = page_signature
             if repeated_page_count >= 2:
-                logger.warning("订单列表第 %s 页连续重复，停止分页", page_number)
-                break
-            last_page_signature = page_signature
+                incomplete(f"订单列表第 {page_number} 页连续重复，停止分页；扫描结果不完整")
+            if truncated:
+                incomplete(
+                    f"订单列表达到 {_MAX_PENDING_ORDER_RECORDS} 条记录，当前页仍有更多订单，结果不完整"
+                )
             page_number += 1
         return [
             candidate for candidate in pending

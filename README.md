@@ -213,11 +213,13 @@ max(1 元, 档位价 30%) 的一档；差太远会明确失败，不猜。
 | 查不到订单金额，且是固定天数 | 用固定天数继续发货 |
 | 查不到订单金额，且是按金额换算 / 按商品规格 | 不发，记 `upstream_failed`（原因：查不到订单金额） |
 | 金额超过 `XY_MAX_ORDER_CNY` | 不发，记 `upstream_failed`（原因：订单金额超上限） |
-| 2018K 建卡密失败 | 不发，记 `upstream_failed`（原因带 2018K 返回的 message） |
-| 确认发货失败（如 `ORDER_STATUS_ERROR`） | **不发送卡密**，记 `confirm_failed`；2018K 卡密尝试自动删除，删不掉则把卡密 ID 写进详情 |
-| 订单已发货（`ORDER_ALREADY_DELIVERY`） | 视为已发货，允许发送卡密，记 `delivered` |
-| 卡密建好了但闲鱼消息发不出去 | 明确未写入时记 `send_failed` 并回滚；写入结果未知时记 `send_unknown`，保留卡密/链接，禁止自动重试，需人工核对 |
-| 确认发货或发送过程中断 | 记 `confirm_unknown`，保留资源并阻止自动重放，需人工核对订单和消息状态 |
+| 2018K 明确拒绝建卡 | 不发，记 `upstream_failed`（原因带 2018K 返回的 message） |
+| 2018K 建卡超时、坏响应或结果不明 | 记 `upstream_unknown`，不自动重试；核对 2018K 后台后人工处理 |
+| 确认发货被明确拒绝（如 `ORDER_STATUS_ERROR`） | **不发送卡密**，记 `confirm_failed`；尝试回滚已建资源，回滚失败记 `resource_cleanup_failed` 并要求人工清理 |
+| 确认发货请求在成功前中断或结果不明 | 记 `confirm_unknown`，保留资源并阻止自动重放，需人工核对订单状态 |
+| 订单已发货（`ORDER_ALREADY_DELIVERY`） | 视为确认成功，允许发送卡密，记 `delivered` |
+| 消息明确未发送 | 确认已成功时记 `confirmed_send_failed` 并保留资源；未启用确认时记 `send_failed` 并尝试回滚，回滚失败记 `resource_cleanup_failed` |
+| 发送被取消或写入结果未知 | 确认已成功或未启用确认时记 `send_unknown`，保留卡密/链接并禁止自动重试，需人工核对 |
 
 事后查事故：
 
@@ -346,7 +348,7 @@ XY_ACCOUNT_LINK_TTL_DAYS=10
 | 发货文案 | 支持变量 `{card}` `{link}` `{qr_url}` `{buyer}` `{item_id}` `{order_id}` `{date}` `{amount}` `{days}` `{quantity}`（`{quota}` 作为 `{days}` 的别名保留；账号池模式 `{card}` 与 `{link}` 等价） |
 | 2018K 实例 | 上游模式必填：这条规则在哪个实例上建卡密（Miracles / MiraclesX64） |
 | 卡密时长 | 上游模式：默认「本商品固定天数」；多规格选「按商品规格」逐档设天数；也可选「每 1 元 = N 天」 |
-| 自动确认 | 勾选后，**先**调用免物流发货接口确认成功，再发送卡密；确认失败（如 ORDER_STATUS_ERROR）不发送卡密，订单记为 confirm_failed |
+| 自动确认 | 勾选后，**先**调用免物流发货接口；明确拒绝时不发送卡密并记 `confirm_failed`，确认请求在成功前中断或结果不明时记 `confirm_unknown`；确认成功后才发送 |
 | 优先级 | 数字越大越优先（同商品多规则时） |
 
 典型文案：

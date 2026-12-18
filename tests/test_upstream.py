@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 
 import msgpack
 import pytest
 
+from app.codec import IncomingMessage
 from app.db import Database
 from app.engine import DeliveryEngine
 from app.minidaily import MiniDailyInvite
 from app.runner import AccountWorker
-from app.upstream import Provisioned, UpstreamError
+from app.upstream import Provisioned, UpstreamError, UpstreamOutcomeUnknown
 
 
 class FakeProvisioner:
@@ -183,6 +185,27 @@ async def test_confirm_failure_does_not_send_card(db):
     assert orders[0]["card_code"] == "CARD-ABCD-EFGH"
 
 
+async def test_confirm_failure_with_revoke_failure_keeps_cleanup_status(db):
+    class UnableToRevoke(FakeProvisioner):
+        async def revoke(self, provisioned):
+            self.revoked.append(provisioned.card_code)
+            return False, "需要人工删除"
+
+    await db.save_rule(dict(UPSTREAM_RULE))
+    provisioner = UnableToRevoke()
+    worker, account_id = await build(db, provisioner)
+    worker.client.confirm_result = (False, "ORDER_STATUS_ERROR::订单状态不正确")
+
+    await worker._on_frame(paid_frame())
+
+    assert worker.client.sent == []
+    assert provisioner.revoked == ["CARD-ABCD-EFGH"]
+    row = (await db.list_orders())[0]
+    assert row["status"] == "resource_cleanup_failed"
+    assert "需要人工删除" in row["detail"]
+    assert await db.delivered_order_exists(account_id, "2503688126356636370")
+
+
 async def test_already_delivered_order_still_sends_card(db):
     await db.save_rule(dict(UPSTREAM_RULE))
     provisioner = FakeProvisioner()
@@ -257,13 +280,13 @@ class FlakyClient(FakeClient):
 
 
 class FlakyProvisioner(FakeProvisioner):
-    """第一次建卡网络失败，第二次成功。"""
+    """首次收到明确可重试的业务失败，第二次成功。"""
 
     async def provision(self, software_id: str, days: int, label: str, username: str = "") -> Provisioned:
         self.calls.append((days, label))
         self.usernames.append(username)
         if len(self.calls) == 1:
-            raise UpstreamError("2018K 创建卡密网络请求失败：timeout")
+            raise UpstreamError("2018K 明确拒绝本次创建请求：临时业务错误")
         return Provisioned(card_code="CARD-ABCD-EFGH", card_mask="CARD…EFGH",
                            days=days, software_id=software_id)
 
@@ -458,7 +481,7 @@ async def test_upstream_creates_one_card_per_quantity(db, monkeypatch):
     assert orders[0]["quantity"] == 2
 
 
-async def test_upstream_retries_transient_card_failure(db, monkeypatch):
+async def test_upstream_retries_explicit_card_failure(db, monkeypatch):
     monkeypatch.setattr("app.runner.PROVISION_RETRY_DELAY", 0)
     await db.save_rule(dict(UPSTREAM_RULE))
     provisioner = FlakyProvisioner()
@@ -470,6 +493,67 @@ async def test_upstream_retries_transient_card_failure(db, monkeypatch):
     orders = await db.list_orders()
     assert orders[0]["status"] == "delivered"
     assert orders[0]["card_code"] == "CARD-ABCD-EFGH"
+
+
+async def test_upstream_does_not_retry_unknown_card_creation(db):
+    class UnknownOutcomeProvisioner(FakeProvisioner):
+        async def provision(
+            self, software_id: str, days: int, label: str, username: str = ""
+        ) -> Provisioned:
+            self.calls.append((days, label))
+            self.usernames.append(username)
+            raise UpstreamOutcomeUnknown("create response timed out")
+
+    await db.save_rule(dict(UPSTREAM_RULE))
+    provisioner = UnknownOutcomeProvisioner()
+    worker, account_id = await build(db, provisioner)
+
+    await worker._on_frame(paid_frame())
+
+    assert len(provisioner.calls) == 1
+    assert worker.client.sent == []
+    assert worker.client.confirmed == []
+    assert (await db.list_orders())[0]["status"] == "upstream_unknown"
+    assert await db.delivered_order_exists(account_id, "2503688126356636370")
+
+
+async def test_cancel_during_multi_card_provision_revokes_known_cards(db):
+    class CancelProvisioner(FakeProvisioner):
+        def __init__(self):
+            super().__init__()
+            self.started = asyncio.Event()
+            self.never = asyncio.Event()
+
+        async def provision(
+            self, software_id: str, days: int, label: str, username: str = ""
+        ) -> Provisioned:
+            self.calls.append((days, label))
+            self.usernames.append(username)
+            if len(self.calls) == 1:
+                return Provisioned("CARD-1", "CARD…-1", days, software_id)
+            self.started.set()
+            await self.never.wait()
+            raise AssertionError("unreachable")
+
+    await db.save_rule(dict(UPSTREAM_RULE))
+    provisioner = CancelProvisioner()
+    worker, account_id = await build(db, provisioner)
+    msg = IncomingMessage(
+        chat_id="chat-1", sender_id="3149637063", sender_name="买家小王",
+        content="[我已付款，等待你发货]", item_id="900052644277",
+        order_id="2503688126356636370", amount_cny_hint=20.0, quantity=2,
+    )
+
+    task = asyncio.create_task(worker._provision(msg, UPSTREAM_RULE, provisioner=provisioner))
+    await asyncio.wait_for(provisioner.started.wait(), timeout=3)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert provisioner.revoked == ["CARD-1"]
+    row = (await db.list_orders())[0]
+    assert row["status"] == "upstream_unknown"
+    assert await db.delivered_order_exists(account_id, msg.order_id)
 
 
 async def test_upstream_failure_sends_nothing(db):

@@ -5,12 +5,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import secrets
 import time
 from typing import Any
 
 from .autoreply import AutoReplyEngine, ReplyDecision
 from .client import (
+    ConfirmOutcomeUnknown,
     CookieExpired,
+    OrderScanIncomplete,
     RiskControl,
     SendOutcomeUnknown,
     TokenExpired,
@@ -46,7 +49,13 @@ from .engine import (
 from .minidaily import MiniDailyClient, MiniDailyError, MiniDailyInvite
 from .money import AmountError, amount_from_order_item, pick_amount
 from .social import SocialAutomation, social_event
-from .upstream import Provisioned, Provisioner, UpstreamError, build_card_label
+from .upstream import (
+    Provisioned,
+    Provisioner,
+    UpstreamError,
+    UpstreamOutcomeUnknown,
+    build_card_label,
+)
 from .xxgkami import XXGKamiOutcomeUnknown, XXGKamiProvisioner
 
 logger = logging.getLogger(__name__)
@@ -224,6 +233,8 @@ class AccountWorker:
         self._unread_notified: set[str] = set()
         #: (chat_key, rule_id)：正在发的那条自动回复，防止同一会话被连发两次
         self._replying: set[tuple[str, int]] = set()
+        #: 发送结果不确定且无法落下 reply_hit 时，进程内仍禁止重发
+        self._reply_uncertain: set[tuple[str, int]] = set()
         #: 在飞的自动回复任务，stop() 时一并取消
         self._reply_tasks: set[asyncio.Task[None]] = set()
         #: order_id -> (取回时刻, 订单详情)，避免同一单查两遍
@@ -814,8 +825,8 @@ class AccountWorker:
             return None
 
         claim = (decision.chat_key, int((decision.rule or {}).get("id") or 0))
-        if claim in self._replying:
-            logger.debug("[%s] 这条自动回复正在发送中，跳过重复触发", self.name)
+        if claim in self._replying or claim in self._reply_uncertain:
+            logger.debug("[%s] 这条自动回复正在发送或结果待核对，跳过重复触发", self.name)
             return None
         self._replying.add(claim)
         task = asyncio.create_task(
@@ -825,6 +836,22 @@ class AccountWorker:
         self._reply_tasks.add(task)
         task.add_done_callback(self._reply_tasks.discard)
         return task
+
+    async def _record_reply_hit_or_hold(
+        self, msg: IncomingMessage, decision: ReplyDecision
+    ) -> None:
+        """Persist a potentially-sent reply before allowing the rule to run again."""
+        rule_id = int((decision.rule or {}).get("id") or 0)
+        claim = (decision.chat_key, rule_id)
+        self._reply_uncertain.add(claim)
+        try:
+            await self.db.record_reply_hit(
+                self.account_id, msg.sender_id, decision.chat_key, rule_id
+            )
+        except Exception as exc:
+            logger.error("[%s] 自动回复去重状态落盘失败，暂时阻止重复发送：%s", self.name, exc)
+        else:
+            self._reply_uncertain.discard(claim)
 
     async def _send_auto_reply(self, msg: IncomingMessage, decision: ReplyDecision,
                                claim: tuple[str, int] | None = None) -> bool:
@@ -845,20 +872,17 @@ class AccountWorker:
                 await self.client.send_text_safe(msg.chat_id, msg.sender_id, decision.content)
             except SendOutcomeUnknown as exc:
                 logger.error("[%s] 自动回复发送结果未知：%s", self.name, exc)
-                try:
-                    await self.db.record_reply_hit(
-                        self.account_id, msg.sender_id, decision.chat_key, int(rule.get("id") or 0)
-                    )
-                except Exception as record_exc:
-                    logger.error("[%s] 未知自动回复的去重记录失败：%s", self.name, record_exc)
+                await self._record_reply_hit_or_hold(msg, decision)
                 return False
+            except asyncio.CancelledError:
+                # 取消发生在 WebSocket 写入等待中时，平台仍可能已接收消息。
+                await self._record_reply_hit_or_hold(msg, decision)
+                raise
             except XianyuError as exc:
                 logger.error("[%s] 自动回复发送失败：%s", self.name, exc)
                 return False
 
-            await self.db.record_reply_hit(
-                self.account_id, msg.sender_id, decision.chat_key, int(rule.get("id") or 0)
-            )
+            await self._record_reply_hit_or_hold(msg, decision)
             await self.db.log_message(
                 account_id=self.account_id, chat_id=msg.chat_id, sender_id=msg.sender_id,
                 sender_name=msg.sender_name, item_id=msg.item_id, order_id=msg.order_id,
@@ -1180,7 +1204,14 @@ class AccountWorker:
         if self.client is None:
             return 0
         self._last_poll_at = time.monotonic()
-        pending = await self.client.list_pending_orders()
+        try:
+            pending = await self.client.list_pending_orders()
+        except OrderScanIncomplete as exc:
+            pending = exc.orders
+            logger.warning(
+                "[%s] 订单列表扫描不完整，继续处理已读取的 %s 单：%s",
+                self.name, len(pending), exc,
+            )
         if not pending:
             return 0
 
@@ -1276,17 +1307,13 @@ class AccountWorker:
         try:
             chat_id, chat_error = await self._resolve_chat(buyer_id, item_id)
         except BaseException:
-            cleanup_errors = await self._release_leased_card(decision)
-            if cleanup_errors:
-                await self._mark_resource_cleanup_failed(msg, decision, cleanup_errors)
+            await self._release_leased_card_safely(msg, decision)
             raise
         if chat_id is None:
             logger.error("[%s] 订单 %s 创建会话失败：%s", self.name, order_id, chat_error)
             # 决策阶段已锁住全部卡密，没发出去就全部还回库存。
-            cleanup_errors = await self._release_leased_card(decision)
-            if cleanup_errors:
-                await self._mark_resource_cleanup_failed(msg, decision, cleanup_errors)
-            else:
+            cleanup_errors = await self._release_leased_card_safely(msg, decision)
+            if not cleanup_errors:
                 await self._record_failure(msg, rule, "创建会话失败：" + str(chat_error))
             return False
         msg.chat_id = chat_id
@@ -1418,9 +1445,7 @@ class AccountWorker:
             return await self._deliver_once(msg, decision)
         if order_key in self._inflight:
             logger.info("[%s] 订单 %s 正在发货中，跳过这次重复触发", self.name, order_key)
-            cleanup_errors = await self._release_leased_card(decision)
-            if cleanup_errors:
-                await self._mark_resource_cleanup_failed(msg, decision, cleanup_errors)
+            await self._release_leased_card_safely(msg, decision)
             return False
         self._inflight.add(order_key)
         try:
@@ -1444,11 +1469,55 @@ class AccountWorker:
         except BaseException:
             if (decision.rule or {}).get("mode") == "xxgkami":
                 await self._mark_xxgkami_interrupted(msg)
-            elif getattr(decision, "send_attempted", False) or getattr(
-                decision, "confirm_attempted", False
-            ) or getattr(decision, "confirm_succeeded", False):
+            elif getattr(decision, "claim_outcome_unknown", False):
+                await self._mark_resource_cleanup_failed(
+                    msg, decision, ["订单认领提交结果无法核对"]
+                )
+            elif getattr(decision, "send_outcome_unknown", False) or getattr(
+                decision, "message_sent", False
+            ) or (
+                getattr(decision, "confirm_attempted", False)
+                and not getattr(decision, "confirm_result_known", False)
+            ) or (
+                getattr(decision, "send_attempted", False)
+                and not getattr(decision, "send_result_known", False)
+            ):
                 decision.send_outcome_unknown = True
                 await self._mark_send_unknown(msg, decision)
+            elif getattr(decision, "confirm_result_known", False) and not getattr(
+                decision, "confirm_succeeded", False
+            ):
+                decision.claim_succeeded = False
+                try:
+                    await self.db.record_order(
+                        account_id=self.account_id, order_id=msg.order_id,
+                        status="confirm_failed",
+                        detail="平台明确拒绝确认发货；后续清理/状态记录中断，可安全重试",
+                    )
+                except Exception as record_exc:
+                    logger.error("[%s] 确认失败状态补记失败：%s", self.name, record_exc)
+            elif getattr(decision, "confirm_succeeded", False) and getattr(
+                decision, "send_result_known", False
+            ) and not getattr(decision, "message_sent", False):
+                try:
+                    await self.db.record_order(
+                        account_id=self.account_id, order_id=msg.order_id,
+                        status="confirmed_send_failed",
+                        detail="平台已确认发货，但消息明确未发送；资源保留待人工处理",
+                    )
+                except Exception as record_exc:
+                    logger.error("[%s] 确认后发送失败状态补记失败：%s", self.name, record_exc)
+            elif getattr(decision, "send_result_known", False) and not getattr(
+                decision, "message_sent", False
+            ):
+                decision.claim_succeeded = False
+                try:
+                    await self.db.record_order(
+                        account_id=self.account_id, order_id=msg.order_id,
+                        status="send_failed", detail="发送接口明确未写入；可安全重试",
+                    )
+                except Exception as record_exc:
+                    logger.error("[%s] 明确发送失败状态补记失败：%s", self.name, record_exc)
             elif getattr(decision, "claim_succeeded", False):
                 decision.send_outcome_unknown = True
                 await self._mark_send_unknown(
@@ -1458,10 +1527,18 @@ class AccountWorker:
                 )
             if not getattr(decision, "message_sent", False) and not getattr(
                 decision, "send_outcome_unknown", False
-            ) and not getattr(decision, "claim_succeeded", False):
-                cleanup_errors = await self._release_leased_card(decision)
-                if cleanup_errors:
-                    await self._mark_resource_cleanup_failed(msg, decision, cleanup_errors)
+            ) and (
+                not getattr(decision, "claim_succeeded", False)
+                or (
+                    getattr(decision, "confirm_result_known", False)
+                    and not getattr(decision, "confirm_succeeded", False)
+                )
+                or (
+                    getattr(decision, "send_result_known", False)
+                    and not getattr(decision, "confirm_succeeded", False)
+                )
+            ):
+                await self._release_leased_card_safely(msg, decision)
             raise
         if (
             not sent
@@ -1469,9 +1546,7 @@ class AccountWorker:
             and not getattr(decision, "send_outcome_unknown", False)
             and not getattr(decision, "confirm_succeeded", False)
         ):
-            cleanup_errors = await self._release_leased_card(decision)
-            if cleanup_errors:
-                await self._mark_resource_cleanup_failed(msg, decision, cleanup_errors)
+            await self._release_leased_card_safely(msg, decision)
         return sent
 
     async def _mark_xxgkami_interrupted(self, msg: IncomingMessage) -> None:
@@ -1492,6 +1567,43 @@ class AccountWorker:
             # 原预占行仍在；数据库故障不能触发第二次 create。
             logger.error("[%s] 小小怪中断状态记录失败，保留原预占：%s", self.name, exc)
 
+    async def _revoke_unclaimed_provisioned(
+        self, msg: IncomingMessage, decision: Any | None, provisioner: Any,
+        provisioned: list[Provisioned],
+    ) -> list[str]:
+        """Revoke unclaimed upstream cards, finishing compensation after cancellation."""
+        async def cleanup() -> list[str]:
+            cleanup_errors: list[str] = []
+            for item in provisioned:
+                try:
+                    removed, note = await provisioner.revoke(item)
+                except asyncio.CancelledError as exc:
+                    removed, note = False, "撤销请求被取消：" + str(exc)
+                except Exception as exc:
+                    removed, note = False, str(exc)
+                if not removed:
+                    cleanup_errors.append(
+                        f"上游卡密 {item.card_code} 未能自动撤销：{note}"
+                    )
+            return cleanup_errors
+
+        cleanup_task = asyncio.create_task(cleanup())
+        cancellation: asyncio.CancelledError | None = None
+        while True:
+            try:
+                cleanup_errors = await asyncio.shield(cleanup_task)
+                break
+            except asyncio.CancelledError as exc:
+                cancellation = cancellation or exc
+                if cleanup_task.done():
+                    cleanup_errors = cleanup_task.result()
+                    break
+        if cleanup_errors:
+            await self._mark_resource_cleanup_failed(msg, decision, cleanup_errors)
+        if cancellation is not None:
+            raise cancellation
+        return cleanup_errors
+
     async def _mark_send_unknown(
         self, msg: IncomingMessage, decision: Any, *, detail: str = ""
     ) -> None:
@@ -1502,10 +1614,14 @@ class AccountWorker:
                 (self.account_id, msg.order_id),
             )
             if row is not None and row["status"] in {"sending", "send_unknown"}:
+                claim_token = getattr(decision, "claim_token", None)
+                if claim_token and ("delivery_claim:" + claim_token) not in str(row["detail"] or ""):
+                    return
                 if row["status"] == "send_unknown":
                     return
                 status = "confirm_unknown" if (
                     getattr(decision, "confirm_attempted", False)
+                    and not getattr(decision, "confirm_result_known", False)
                     and not getattr(decision, "confirm_succeeded", False)
                 ) else "send_unknown"
                 await self.db.record_order(
@@ -1528,6 +1644,10 @@ class AccountWorker:
         for cid in card_ids:
             try:
                 await self.db.release_card(cid)
+            except asyncio.CancelledError as exc:
+                failed_cards.append(cid)
+                cleanup_errors.append(f"卡密 {cid}：{exc}")
+                logger.error("[%s] 卡密 %s 回滚被取消，需人工清理：%s", self.name, cid, exc)
             except Exception as exc:
                 failed_cards.append(cid)
                 cleanup_errors.append(f"卡密 {cid}：{exc}")
@@ -1544,12 +1664,36 @@ class AccountWorker:
         if token:
             try:
                 restored = await self.db.release_account_link(token)
+            except asyncio.CancelledError as exc:
+                cleanup_errors.append(f"账号链接 {token}：{exc}")
+                logger.error("[%s] 账号链接 %s 回滚被取消，需人工清理：%s", self.name, token, exc)
             except Exception as exc:
                 cleanup_errors.append(f"账号链接 {token}：{exc}")
                 logger.error("[%s] 账号链接 %s 回滚失败，需人工清理：%s", self.name, token, exc)
             else:
                 decision.account_token = None
                 logger.warning("[%s] 账号链接 %s 未发出，%s 个账号已退回池子", self.name, token, restored)
+        return cleanup_errors
+
+    async def _release_leased_card_safely(
+        self, msg: IncomingMessage, decision: Any
+    ) -> list[str]:
+        """Finish compensating leased resources even if the caller is cancelled."""
+        cleanup_task = asyncio.create_task(self._release_leased_card(decision))
+        cancellation: asyncio.CancelledError | None = None
+        while True:
+            try:
+                cleanup_errors = await asyncio.shield(cleanup_task)
+                break
+            except asyncio.CancelledError as exc:
+                cancellation = cancellation or exc
+                if cleanup_task.done():
+                    cleanup_errors = cleanup_task.result()
+                    break
+        if cleanup_errors:
+            await self._mark_resource_cleanup_failed(msg, decision, cleanup_errors)
+        if cancellation is not None:
+            raise cancellation
         return cleanup_errors
 
     async def _mark_resource_cleanup_failed(
@@ -1566,17 +1710,29 @@ class AccountWorker:
                 (self.account_id, msg.order_id),
             )
             current_status = str(row["status"] or "") if row is not None else ""
+            claim_token = getattr(decision, "claim_token", None)
+            owns_sending_claim = bool(
+                row is not None
+                and current_status == "sending"
+                and claim_token
+                and "delivery_claim:" + claim_token in str(row["detail"] or "")
+            )
             protected = {
                 "delivered", "sending", "send_unknown", "confirm_unknown",
-                "confirmed_send_failed", "resource_cleanup_failed", "topup_unknown",
-                "xxgkami_provisioning", "xxgkami_unknown", "xxgkami_manual",
+                "confirmed_send_failed", "resource_cleanup_failed", "upstream_unknown",
+                "topup_unknown", "xxgkami_provisioning", "xxgkami_unknown", "xxgkami_manual",
             }
-            status = current_status if current_status in protected else "resource_cleanup_failed"
+            status = (
+                "resource_cleanup_failed" if owns_sending_claim
+                else current_status if current_status in protected
+                else "resource_cleanup_failed"
+            )
             if row is not None:
                 detail = str(row["detail"] or "") + "；" + detail
                 await self.db.record_order(
                     account_id=self.account_id, order_id=msg.order_id,
                     status=status, detail=detail,
+                    claim_token=claim_token if owns_sending_claim else None,
                 )
             else:
                 rule = getattr(decision, "rule", None) or {}
@@ -1672,7 +1828,11 @@ class AccountWorker:
             quantity = len(invites) or quantity
             card_code = "\n".join(item.token for item in invites)
         elif decision.needs_accounts:
-            prepared_accounts = await self._prepare_accounts(msg, rule)
+            allocation_token = secrets.token_urlsafe(32)
+            decision.account_token = allocation_token
+            prepared_accounts = await self._prepare_accounts(
+                msg, rule, token=allocation_token
+            )
             if prepared_accounts is None:
                 return False
             allocation, amount_cny, days, content = prepared_accounts
@@ -1687,7 +1847,11 @@ class AccountWorker:
         # 小小怪已在 create 前完成耐久预占并保存卡串；2018K 保持原认领时机。
         claimed = is_xxgkami
         if not claimed:
-            # A cancellation at the await boundary can occur after SQLite commits.
+            # Cancellation may arrive either side of COMMIT. A per-attempt marker distinguishes
+            # our own committed claim from another worker's shared `sending` row.
+            claim_token = secrets.token_hex(16)
+            decision.claim_token = claim_token
+            claim_marker = "delivery_claim:" + claim_token
             decision.claim_succeeded = True
             try:
                 claimed = await self.db.mark_sending(
@@ -1695,34 +1859,37 @@ class AccountWorker:
                     buyer_id=msg.sender_id, buyer_name=msg.sender_name, rule_id=rule.get("id"),
                     card_id=decision.card_id, content=content, status="sending",
                     amount_cny=amount_cny, duration_days=days, software_id=software_id,
-                    card_code=card_code,
-                    quantity=quantity,
+                    card_code=card_code, quantity=quantity, detail=claim_marker,
                 )
             except BaseException:
-                # Cancellation may arrive either side of COMMIT; inspect durable state before
-                # deciding whether the leased inventory must stay out of circulation.
                 try:
                     row = await self.db.fetch_one(
-                        "SELECT status FROM orders WHERE account_id = ? AND order_id = ?",
+                        "SELECT status, detail FROM orders WHERE account_id = ? AND order_id = ?",
                         (self.account_id, msg.order_id),
                     )
-                    decision.claim_succeeded = (
-                        row is not None and str(row["status"] or "") == "sending"
+                    decision.claim_succeeded = bool(
+                        row is not None
+                        and str(row["status"] or "") == "sending"
+                        and claim_marker in str(row["detail"] or "")
                     )
                 except Exception as inspect_exc:
                     decision.claim_succeeded = True
+                    decision.claim_outcome_unknown = True
                     logger.error("[%s] 订单认领状态无法核对，保留已锁资源：%s", self.name, inspect_exc)
+                if not decision.claim_succeeded and provisioned:
+                    await self._revoke_unclaimed_provisioned(
+                        msg, decision, provisioner, provisioned
+                    )
                 raise
             if not claimed:
                 decision.claim_succeeded = False
                 logger.warning("[%s] 订单 %s 已发出或正在由另一条路径发送，本次跳过",
                                self.name, msg.order_id)
-                # 上游卡是在认领之前建的；认领失败必须把它们删掉，不能静默留在上游。
-                for item in provisioned:
-                    try:
-                        await provisioner.revoke(item)
-                    except Exception as exc:
-                        logger.warning("[%s] 认领失败后回滚卡密失败：%s", self.name, exc)
+                # 上游卡是在认领之前建的；认领失败必须回滚本次刚创建的资源。
+                if provisioned:
+                    await self._revoke_unclaimed_provisioned(
+                        msg, decision, provisioner, provisioned
+                    )
                 return False
             decision.claim_succeeded = True
 
@@ -1732,7 +1899,12 @@ class AccountWorker:
         confirm_note = ""
         if decision.auto_confirm and msg.order_id:
             decision.confirm_attempted = True
-            ok, detail = await self.client.confirm_shipping(msg.order_id)
+            try:
+                ok, detail = await self.client.confirm_shipping(msg.order_id)
+            except ConfirmOutcomeUnknown:
+                decision.confirm_outcome_unknown = True
+                raise
+            decision.confirm_result_known = True
             already_delivered = "ORDER_ALREADY_DELIVERY" in detail.upper()
             if ok:
                 confirm_note = "确认发货成功：" + detail
@@ -1746,13 +1918,12 @@ class AccountWorker:
             if not ok and not already_delivered:
                 failure_detail = confirm_note
                 cleanup_failed = False
-                for item in provisioned:
-                    removed, note = await provisioner.revoke(item)
-                    failure_detail += "；" + note
-                    if removed:
-                        failure_detail += "；卡密已删除"
-                    else:
-                        cleanup_failed = True
+                cleanup_notes = await self._revoke_unclaimed_provisioned(
+                    msg, decision, provisioner, provisioned
+                )
+                if cleanup_notes:
+                    failure_detail += "；" + "；".join(cleanup_notes)
+                cleanup_failed = cleanup_failed or bool(cleanup_notes)
                 for item in invites:
                     failure_detail += "；MiniDaily 链接：" + item.url
                 account_note, account_cleanup_failed = await self._release_account_token(
@@ -1771,6 +1942,10 @@ class AccountWorker:
                     ),
                     detail=failure_detail, amount_cny=amount_cny, duration_days=days,
                     software_id=software_id, card_code=card_code, quantity=quantity,
+                    claim_token=(
+                        getattr(decision, "claim_token", None)
+                        if cleanup_failed and not is_xxgkami else None
+                    ),
                 )
                 logger.warning("[%s] 订单 %s 确认发货失败，未发送卡密：%s",
                                self.name, msg.order_id, failure_detail)
@@ -1778,6 +1953,7 @@ class AccountWorker:
         try:
             decision.send_attempted = True
             await self.client.send_text_safe(msg.chat_id, msg.sender_id, content)
+            decision.send_result_known = True
         except SendOutcomeUnknown as exc:
             logger.error("[%s] 发货消息发送结果未知：%s", self.name, exc)
             decision.send_outcome_unknown = True
@@ -1807,6 +1983,7 @@ class AccountWorker:
             return False
         except XianyuError as exc:
             logger.error("[%s] 发货消息发送失败：%s", self.name, exc)
+            decision.send_result_known = True
             if decision.confirm_succeeded:
                 decision.account_token = None
                 detail = "确认发货已成功，但消息明确未发送；资源保留，禁止自动重试，需人工处理/补发核对；" + str(exc)
@@ -1827,14 +2004,11 @@ class AccountWorker:
                 return False
             detail = ("小小怪发送结果未知，禁止自动重试；" if is_xxgkami else "") + str(exc)
             cleanup_failed = False
-            for item in provisioned:
-                # 卡密已经建出来了；补偿交给创建它的 provider，不能跨平台删卡。
-                removed, note = await provisioner.revoke(item)
-                detail += "；" + note
-                if removed:
-                    card_code = item.card_code
-                else:
-                    cleanup_failed = True
+            cleanup_notes = await self._revoke_unclaimed_provisioned(
+                msg, decision, provisioner, provisioned
+            )
+            detail += "；" + "；".join(cleanup_notes)
+            cleanup_failed = bool(cleanup_notes)
             for item in invites:
                 detail += "；MiniDaily 链接：" + item.url
             account_note, account_cleanup_failed = await self._release_account_token(
@@ -1853,6 +2027,10 @@ class AccountWorker:
                 ),
                 amount_cny=amount_cny, duration_days=days, software_id=software_id,
                 card_code=card_code, quantity=quantity,
+                claim_token=(
+                    getattr(decision, "claim_token", None)
+                    if cleanup_failed and not is_xxgkami else None
+                ),
             )
             return False
 
@@ -2139,7 +2317,7 @@ class AccountWorker:
         return invites, amount_cny, days, content
 
     async def _prepare_accounts(
-        self, msg: IncomingMessage, rule: dict[str, Any]
+        self, msg: IncomingMessage, rule: dict[str, Any], *, token: str | None = None
     ) -> tuple[Any, float | None, int, str] | None:
         """账号池模式：按件数原子锁定账号，生成一个专属链接并渲染文案。"""
         if not msg.order_id:
@@ -2195,6 +2373,7 @@ class AccountWorker:
             return None
 
         item_id = msg.item_id or str(rule.get("item_id") or "*")
+        token = token or secrets.token_urlsafe(32)
         try:
             allocation = await self.db.allocate_accounts(
                 item_id=item_id,
@@ -2202,6 +2381,7 @@ class AccountWorker:
                 buyer_id=msg.sender_id,
                 count=quantity,
                 ttl_days=settings.account_link_ttl_days,
+                token=token,
             )
         except Exception as exc:
             logger.exception("[%s] 账号池分配失败：%s", self.name, exc)
@@ -2271,9 +2451,9 @@ class AccountWorker:
         self, software_id: str, days: int, label: str, *, username: str,
         provisioner: Provisioner | None = None,
     ) -> Provisioned:
-        """建卡失败后最多重试一次，间隔 10 秒。
+        """确定性建卡失败后最多重试一次，间隔 10 秒。
 
-        配置错误/实例不存在这类确定性错误不重试，避免无意义的重复请求。
+        配置错误和结果不明的请求不重试，避免重复建卡。
         """
         provisioner = provisioner if provisioner is not None else self.provisioner
         assert provisioner is not None
@@ -2281,6 +2461,8 @@ class AccountWorker:
             return await provisioner.provision(
                 software_id, days, label, username=username
             )
+        except UpstreamOutcomeUnknown:
+            raise
         except UpstreamError as exc:
             text = str(exc)
             if any(marker in text for marker in (
@@ -2434,16 +2616,48 @@ class AccountWorker:
                     software_id, days, label, username=msg.sender_name or "买家",
                     provisioner=provisioner,
                 ))
+        except UpstreamOutcomeUnknown as exc:
+            logger.error("[%s] 2018K 建卡结果未知（已建 %s/%s 张）：%s",
+                         self.name, len(provisioned), quantity, exc)
+            cleanup_notes = await self._revoke_unclaimed_provisioned(
+                msg, None, provisioner, provisioned
+            )
+            detail = "2018K 建卡结果未知，禁止自动重试：" + str(exc)
+            if provisioned:
+                detail += "；本次已知卡密：" + ", ".join(
+                    item.card_code for item in provisioned
+                )
+            if cleanup_notes:
+                detail += "；已知卡密回滚需人工处理：" + "；".join(cleanup_notes)
+            await self._record_failure(
+                msg, rule, detail, amount_cny=amount_cny, duration_days=days,
+                software_id=software_id, status="upstream_unknown",
+            )
+            return None
+        except asyncio.CancelledError:
+            logger.error("[%s] 2018K 建卡流程被取消（已建 %s/%s 张），禁止自动重试",
+                         self.name, len(provisioned), quantity)
+            await self._revoke_unclaimed_provisioned(
+                msg, None, provisioner, provisioned
+            )
+            await self._record_failure(
+                msg, rule,
+                "2018K 建卡流程被取消，结果可能未知；禁止自动重试，请人工核对",
+                amount_cny=amount_cny, duration_days=days,
+                software_id=software_id, status="upstream_unknown",
+            )
+            raise
         except UpstreamError as exc:
             logger.error("[%s] 2018K 建卡密失败（已建 %s/%s 张）：%s",
                          self.name, len(provisioned), quantity, exc)
-            for item in provisioned:
-                try:
-                    await provisioner.revoke(item)
-                except Exception as revoke_exc:  # 删卡失败只记日志，详情里仍有卡密
-                    logger.warning("[%s] 回滚已建卡密失败：%s", self.name, revoke_exc)
+            cleanup_notes = await self._revoke_unclaimed_provisioned(
+                msg, None, provisioner, provisioned
+            )
+            detail = "2018K 建卡密失败：" + str(exc)
+            if cleanup_notes:
+                detail += "；回滚需人工处理：" + "；".join(cleanup_notes)
             await self._record_failure(
-                msg, rule, "2018K 建卡密失败：" + str(exc),
+                msg, rule, detail,
                 amount_cny=amount_cny, duration_days=days, software_id=software_id,
             )
             return None

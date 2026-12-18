@@ -368,6 +368,45 @@ async def test_cleanup_failure_does_not_overwrite_another_sending_claim(db):
     assert "release failed" in row["detail"]
 
 
+async def test_cleanup_status_cannot_replace_live_sending_claim(db):
+    account_id = await db.upsert_account("主号5", "unb=" + MY + "; _m_h5_tk=t")
+    await db.record_order(
+        account_id=account_id, order_id=ORDER, status="sending", detail="claim marker"
+    )
+
+    await db.record_order(
+        account_id=account_id, order_id=ORDER,
+        status="resource_cleanup_failed", detail="late cleanup failure",
+    )
+
+    row = (await db.list_orders())[0]
+    assert row["status"] == "sending"
+    assert row["detail"] == "claim marker"
+    assert await db.delivered_order_exists(account_id, ORDER)
+
+
+async def test_cleanup_status_can_replace_its_own_sending_claim(db):
+    worker = await build(db, orders=[order()])
+    msg = IncomingMessage(
+        chat_id=CHAT, sender_id=BUYER, sender_name="Ky酸酸酸",
+        content="我已付款，等待你发货", item_id=ITEM, order_id=ORDER,
+        order_verified=True,
+    )
+    decision = await worker.engine.decide(worker.account_id, msg)
+    token = "claim-token"
+    await db.record_order(
+        account_id=worker.account_id, order_id=ORDER, status="sending",
+        detail="delivery_claim:" + token,
+    )
+    decision.claim_token = token
+
+    await worker._mark_resource_cleanup_failed(msg, decision, ["卡密 1：release failed"])
+
+    row = (await db.list_orders())[0]
+    assert row["status"] == "resource_cleanup_failed"
+    assert "release failed" in row["detail"]
+
+
 async def test_claim_failure_before_commit_releases_leased_card(db, monkeypatch):
     worker = await build(db, orders=[order()])
     msg = IncomingMessage(
@@ -456,6 +495,33 @@ async def test_cancel_during_confirmation_keeps_claimed_card(db):
     except asyncio.CancelledError:
         pass
 
+    assert worker.client.sent == []
+    assert (await db.list_cards())[0]["status"] == "sold"
+    assert (await db.list_orders())[0]["status"] == "confirm_unknown"
+    assert await db.delivered_order_exists(worker.account_id, ORDER)
+
+
+async def test_ambiguous_confirmation_keeps_resources_for_reconciliation(db):
+    from app.client import ConfirmOutcomeUnknown
+
+    class UnknownConfirm(FakeClient):
+        async def confirm_shipping(self, order_id):
+            self.confirmed.append(order_id)
+            raise ConfirmOutcomeUnknown("确认响应不是有效 JSON")
+
+    worker = await build(
+        db, orders=[order()], rule={**CARD_RULE, "auto_confirm": True}
+    )
+    worker.client = UnknownConfirm([order()])
+    msg = IncomingMessage(
+        chat_id=CHAT, sender_id=BUYER, sender_name="Ky酸酸酸",
+        content="我已付款，等待你发货", item_id=ITEM, order_id=ORDER,
+        order_verified=True,
+    )
+    with pytest.raises(ConfirmOutcomeUnknown):
+        await worker._deliver(msg, await worker.engine.decide(worker.account_id, msg))
+
+    assert worker.client.confirmed == [ORDER]
     assert worker.client.sent == []
     assert (await db.list_cards())[0]["status"] == "sold"
     assert (await db.list_orders())[0]["status"] == "confirm_unknown"

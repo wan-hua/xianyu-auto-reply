@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -53,6 +54,14 @@ class Decision:
     confirm_succeeded: bool = False
     #: 已开始写入聊天消息；异常时消息可能已被平台接受
     send_attempted: bool = False
+    #: 已知数据库认领属于本次执行；不能仅凭共享 sending 状态推断
+    claim_token: str | None = None
+    claim_outcome_unknown: bool = False
+    #: 确认/发送接口已返回明确结果（而非 transport/任务中断）
+    confirm_result_known: bool = False
+    send_result_known: bool = False
+    #: 确认接口请求可能已被平台接受但响应丢失
+    confirm_outcome_unknown: bool = False
 
     @property
     def should_deliver(self) -> bool:
@@ -251,7 +260,7 @@ class DeliveryEngine:
                             rule=rule, quantity=max(1, int(msg.quantity or 1)),
                             auto_confirm=bool(rule["auto_confirm"]))
 
-        return await self._materialize(rule, msg)
+        return await self._materialize(account_id, rule, msg)
 
     async def decide(self, account_id: int, msg: IncomingMessage) -> Decision:
         """核心判断：要不要给这条消息发货。"""
@@ -304,36 +313,91 @@ class DeliveryEngine:
                             quantity=max(1, int(msg.quantity or 1)),
                             auto_confirm=bool(rule["auto_confirm"]))
 
-        return await self._materialize(rule, msg)
+        return await self._materialize(account_id, rule, msg)
 
-    async def _materialize(self, rule: dict[str, Any], msg: IncomingMessage) -> Decision:
+    async def _release_cards_safely(
+        self, account_id: int, msg: IncomingMessage, rule: dict[str, Any],
+        card_ids: list[int], context: str,
+    ) -> None:
+        """Finish releasing every leased card before propagating cancellation."""
+        async def cleanup() -> None:
+            errors: list[str] = []
+            for card_id in card_ids:
+                try:
+                    await self.db.release_card(card_id)
+                except asyncio.CancelledError as exc:
+                    errors.append(f"卡密 {card_id}：{exc}")
+                    logger.error("卡池%s后释放卡密 %s 被取消：%s", context, card_id, exc)
+                except Exception as exc:
+                    errors.append(f"卡密 {card_id}：{exc}")
+                    logger.error("卡池%s后释放卡密 %s 失败：%s", context, card_id, exc)
+            if errors and msg.order_id:
+                try:
+                    await self.db.record_order(
+                        account_id=account_id, order_id=msg.order_id, item_id=msg.item_id,
+                        buyer_id=msg.sender_id, buyer_name=msg.sender_name,
+                        rule_id=rule.get("id"), card_id=card_ids[0] if card_ids else None,
+                        status="resource_cleanup_failed",
+                        detail="卡池资源回滚失败，禁止自动重试，请人工清理：" + "；".join(errors),
+                        quantity=max(1, int(msg.quantity or 1)),
+                    )
+                except Exception as exc:
+                    logger.error("卡池资源回滚失败状态落盘失败：%s", exc)
+
+        cleanup_task = asyncio.create_task(cleanup())
+        cancellation: asyncio.CancelledError | None = None
+        while True:
+            try:
+                await asyncio.shield(cleanup_task)
+                break
+            except asyncio.CancelledError as exc:
+                cancellation = cancellation or exc
+                if cleanup_task.done():
+                    cleanup_task.result()
+                    break
+        if cancellation is not None:
+            raise cancellation
+
+    async def _materialize(
+        self, account_id: int, rule: dict[str, Any], msg: IncomingMessage
+    ) -> Decision:
         """按规则出内容（卡密池 / 固定文案），不含上游建 Key。"""
         quantity = max(1, int(msg.quantity or 1))
         card_ids: list[int] = []
         card_texts: list[str] = []
+        stock_short = False
         if rule["mode"] == "card":
             item_for_pool = msg.item_id or rule["item_id"]
-            for _ in range(quantity):
-                allocation = await self.db.take_card(item_for_pool or "*", msg.order_id, msg.sender_id)
-                if allocation.content is None:
-                    for card_id in card_ids:
-                        await self.db.release_card(card_id)
-                    return Decision("skip", f"卡密库存不足（需要 {quantity} 张）", rule=rule)
-                if allocation.card_id is not None:
-                    card_ids.append(allocation.card_id)
-                card_texts.append(allocation.content)
+            try:
+                for _ in range(quantity):
+                    allocation = await self.db.take_card(item_for_pool or "*", msg.order_id, msg.sender_id)
+                    if allocation.content is None:
+                        stock_short = True
+                        break
+                    if allocation.card_id is not None:
+                        card_ids.append(allocation.card_id)
+                    card_texts.append(allocation.content)
+            except BaseException:
+                await self._release_cards_safely(account_id, msg, rule, card_ids, "分配中断")
+                raise
+        if stock_short:
+            await self._release_cards_safely(account_id, msg, rule, card_ids, "库存不足")
+            return Decision("skip", f"卡密库存不足（需要 {quantity} 张）", rule=rule)
 
-        content = render(
-            rule["content"],
-            buyer_name=msg.sender_name,
-            item_id=msg.item_id,
-            order_id=msg.order_id,
-            card="\n".join(card_texts),
-            quantity=quantity,
-        )
+        try:
+            content = render(
+                rule["content"],
+                buyer_name=msg.sender_name,
+                item_id=msg.item_id,
+                order_id=msg.order_id,
+                card="\n".join(card_texts),
+                quantity=quantity,
+            )
+        except BaseException:
+            await self._release_cards_safely(account_id, msg, rule, card_ids, "文案渲染中断")
+            raise
         if not content.strip():
-            for card_id in card_ids:
-                await self.db.release_card(card_id)
+            await self._release_cards_safely(account_id, msg, rule, card_ids, "文案为空")
             return Decision("skip", "发货内容为空", rule=rule)
         return Decision(
             "deliver",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -190,6 +191,73 @@ def test_parse_price_tiers_keeps_account_count():
     assert all(t["days"] == 1 for t in tiers)
 
 
+async def test_allocate_cancellation_after_commit_restores_accounts(db: Database, monkeypatch):
+    await _seed_rule_and_accounts(db)
+    original_connect = db.connect
+    first_connection = True
+
+    class CancelAfterCommit:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def __getattr__(self, name):
+            return getattr(self.connection, name)
+
+        async def commit(self):
+            await self.connection.commit()
+            raise asyncio.CancelledError()
+
+    async def connect():
+        nonlocal first_connection
+        connection = await original_connect()
+        if first_connection:
+            first_connection = False
+            return CancelAfterCommit(connection)
+        return connection
+
+    monkeypatch.setattr(db, "connect", connect)
+    with pytest.raises(asyncio.CancelledError):
+        await db.allocate_accounts("900052644277", "order-cancel", "buyer-1", 2, 10)
+
+    assert await db.list_account_links() == []
+    assert len(await db.list_account_pool("available")) == 2
+
+
+async def test_take_card_cancellation_after_commit_releases_selected_card(
+    db: Database, monkeypatch
+):
+    await db.add_cards(["CARD-CANCEL"], "*")
+    original_connect = db.connect
+    first_connection = True
+
+    class CancelAfterCommit:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def __getattr__(self, name):
+            return getattr(self.connection, name)
+
+        async def commit(self):
+            await self.connection.commit()
+            raise asyncio.CancelledError()
+
+    async def connect():
+        nonlocal first_connection
+        connection = await original_connect()
+        if first_connection:
+            first_connection = False
+            return CancelAfterCommit(connection)
+        return connection
+
+    monkeypatch.setattr(db, "connect", connect)
+    with pytest.raises(asyncio.CancelledError):
+        await db.take_card("*", "order-cancel", "buyer-1")
+
+    cards = await db.list_cards()
+    assert len(cards) == 1
+    assert cards[0]["status"] == "available"
+
+
 async def test_account_delivery_uses_sku_account_count(db: Database):
     accounts = [
         {"uin": f"300{i:02d}", "password": f"p{i}", "token": f"t{i}"}
@@ -298,6 +366,28 @@ async def test_account_delivery_keeps_link_after_success(db: Database):
     orders = await db.list_orders(10)
     assert orders[0]["status"] == "delivered"
     assert "账号池链接" in str(orders[0]["detail"])
+
+
+async def test_cancel_after_account_allocation_commit_releases_link(db: Database, monkeypatch):
+    await _seed_rule_and_accounts(db)
+    worker, account_id = await _worker(db)
+    msg = _message()
+    decision = await DeliveryEngine(db).decide_order(account_id, msg)
+    allocate_accounts = db.allocate_accounts
+
+    async def commit_then_cancel(*args, **kwargs):
+        allocation = await allocate_accounts(*args, **kwargs)
+        if allocation is not None:
+            raise asyncio.CancelledError()
+        return allocation
+
+    monkeypatch.setattr(db, "allocate_accounts", commit_then_cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await worker._deliver(msg, decision)
+
+    assert await db.list_account_links() == []
+    assert len(await db.list_account_pool("available")) == 2
+    assert await db.list_account_pool("assigned") == []
 
 
 async def test_account_ambiguous_send_keeps_link_and_blocks_replay(db: Database):

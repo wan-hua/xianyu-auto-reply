@@ -610,6 +610,7 @@ select.in{appearance:none;background-image:linear-gradient(45deg,transparent 50%
                 <option value="confirmed_send_failed">确认成功但发送失败（请人工处理）</option>
                 <option value="resource_cleanup_failed">资源回滚失败（请人工处理）</option>
                 <option value="confirm_failed">确认发货失败（未发卡）</option>
+                <option value="upstream_unknown">2018K 建卡结果未知（请人工核对）</option>
                 <option value="upstream_failed">2018K 建卡失败</option>
                 <option value="xxgkami_provisioning">小小怪建卡处理中 / 待核对</option>
                 <option value="xxgkami_unknown">小小怪结果未知</option>
@@ -1878,6 +1879,7 @@ function orderPill(status) {
     confirmed_send_failed: ["err", "确认成功但发送失败（请人工处理）"],
     resource_cleanup_failed: ["err", "资源回滚失败（请人工处理）"],
     confirm_failed: ["err", "确认发货失败（未发卡）"],
+    upstream_unknown: ["err", "2018K 建卡结果未知（请人工核对）"],
     upstream_failed: ["warn", "2018K 建卡失败"],
     xxgkami_provisioning: ["warn", "小小怪建卡处理中 / 待核对"],
     xxgkami_unknown: ["err", "小小怪结果未知（请人工核对）"],
